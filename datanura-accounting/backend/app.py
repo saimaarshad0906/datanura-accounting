@@ -1,23 +1,17 @@
-from flask import Flask, request, jsonify, send_from_directory, Response, g
+from flask import Flask, request, jsonify, send_from_directory, Response
 from flask_cors import CORS
-import sqlite3, json, os, datetime, urllib.request, urllib.error, re, shutil, hashlib, difflib, math, secrets, hmac
+import sqlite3, json, os, datetime, urllib.request, urllib.error, re, shutil, hashlib, difflib, math
 
 app = Flask(__name__, static_folder='../frontend', static_url_path='')
+CORS(app)
 BASE_DIR = os.path.dirname(__file__)
 DATA_DIR = os.environ.get('DATANURA_DATA_DIR', BASE_DIR)
 DB = os.environ.get('DATANURA_DB', os.path.join(DATA_DIR, 'datanura.db'))
 AUTH_DB = os.environ.get('DATANURA_AUTH_DB', os.path.join(DATA_DIR, 'datanura_auth.db'))
 TENANT_DIR = os.environ.get('DATANURA_TENANT_DIR', os.path.join(DATA_DIR, 'tenants'))
+AUTH_SALT = os.environ.get('DATANURA_AUTH_SALT', 'datanura-saas-auth-v1')
 SECRET_FILE = os.environ.get('DATANURA_SECRET_FILE', os.path.join(DATA_DIR, '.datanura_keys.env'))
-SESSION_TTL_HOURS = int(os.environ.get('DATANURA_SESSION_TTL_HOURS', '12'))
 _MIGRATED_DB_PATHS = set()
-
-# CORS: same-origin by default. Set DATANURA_ALLOWED_ORIGINS to a comma separated
-# list only if the frontend is genuinely served from another domain.
-_ALLOWED_ORIGINS = [o.strip() for o in os.environ.get('DATANURA_ALLOWED_ORIGINS', '').split(',') if o.strip()]
-if _ALLOWED_ORIGINS:
-    CORS(app, origins=_ALLOWED_ORIGINS, supports_credentials=True,
-         allow_headers=['Content-Type', 'X-Auth-Token', 'X-Tenant-Id', 'X-Username', 'X-User-Role'])
 
 def load_secret_file():
     if not os.path.exists(SECRET_FILE):
@@ -57,14 +51,9 @@ def ensure_db_file(path=DB):
 
 def open_db(path):
     ensure_db_file(path)
-    conn = sqlite3.connect(path, timeout=30)
+    conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    try:
-        conn.execute("PRAGMA journal_mode = WAL")
-    except sqlite3.Error:
-        pass
     return conn
 
 def safe_tenant_id(value):
@@ -79,29 +68,13 @@ def tenant_db_path(tenant_id):
     return os.path.join(TENANT_DIR, tenant_id + '.db')
 
 def request_tenant_id():
-    """Raw X-Tenant-Id header. ONLY safe to use for the pre-login endpoints
-    (login / signup). Everything else must use effective_tenant_id(), which
-    reads the tenant from the verified server-side session instead."""
     try:
         return safe_tenant_id(request.headers.get('X-Tenant-Id') or request.headers.get('X-Company-Id') or '')
     except RuntimeError:
         return ''
 
-def effective_tenant_id():
-    """Tenant of the authenticated session. Falls back to the header only on
-    the public login/signup endpoints, where no session exists yet."""
-    ctx = auth_context()
-    if ctx is not None:
-        return ctx['tenant_id']
-    try:
-        if request.path in PUBLIC_PATHS:
-            return request_tenant_id()
-    except RuntimeError:
-        pass
-    return ''
-
 def get_db():
-    tenant_id = effective_tenant_id()
+    tenant_id = request_tenant_id()
     path = tenant_db_path(tenant_id) if tenant_id else DB
     if path not in _MIGRATED_DB_PATHS:
         init_db(path, backup=False)
@@ -111,34 +84,9 @@ def get_db():
 def get_auth_db():
     return open_db(AUTH_DB)
 
-def token_digest(token):
-    return hashlib.sha256(('datanura-session:' + str(token or '')).encode()).hexdigest()
-
-def create_session(tenant_id, username, role):
-    """Issue a random, server-side session token. The raw token is returned to
-    the client once; only its digest is stored."""
-    token = secrets.token_urlsafe(32)
-    expires = (datetime.datetime.now() + datetime.timedelta(hours=SESSION_TTL_HOURS)).isoformat(timespec='seconds')
-    auth_db = get_auth_db()
-    try:
-        auth_db.execute("DELETE FROM sessions WHERE expires_at < ?", (datetime.datetime.now().isoformat(timespec='seconds'),))
-        auth_db.execute(
-            "INSERT INTO sessions(token_hash,tenant_id,username,role,expires_at) VALUES(?,?,?,?,?)",
-            (token_digest(token), safe_tenant_id(tenant_id), (username or '').strip().lower(), (role or '').strip().lower(), expires))
-        auth_db.commit()
-    finally:
-        auth_db.close()
-    return token
-
-def destroy_session(token):
-    if not token:
-        return
-    auth_db = get_auth_db()
-    try:
-        auth_db.execute("DELETE FROM sessions WHERE token_hash=?", (token_digest(token),))
-        auth_db.commit()
-    finally:
-        auth_db.close()
+def make_auth_token(tenant_id, username, role):
+    raw = f"{AUTH_SALT}:{safe_tenant_id(tenant_id)}:{(username or '').strip().lower()}:{(role or '').strip().lower()}"
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 def init_auth_db():
     db = get_auth_db()
@@ -153,55 +101,14 @@ def init_auth_db():
     CREATE TABLE IF NOT EXISTS tenant_users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id TEXT NOT NULL,
-        username TEXT NOT NULL,
+        username TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         role TEXT NOT NULL CHECK(role IN ('admin','accountant','viewer')),
         active INTEGER DEFAULT 1,
         created_at TEXT DEFAULT (datetime('now')),
         FOREIGN KEY(tenant_id) REFERENCES tenants(id)
     );
-    CREATE TABLE IF NOT EXISTS sessions (
-        token_hash TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL DEFAULT '',
-        username TEXT NOT NULL,
-        role TEXT NOT NULL,
-        created_at TEXT DEFAULT (datetime('now')),
-        expires_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
     """)
-    # Older builds declared tenant_users.username as globally UNIQUE, which let one
-    # tenant overwrite/lock out an identically named user in another tenant.
-    # Rebuild the table so uniqueness is scoped to (tenant_id, username).
-    try:
-        sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tenant_users'").fetchone()
-        if sql and 'UNIQUE' in (sql['sql'] or '').upper().split('ROLE')[0]:
-            db.executescript("""
-                ALTER TABLE tenant_users RENAME TO tenant_users_old;
-                CREATE TABLE tenant_users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    tenant_id TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK(role IN ('admin','accountant','viewer')),
-                    active INTEGER DEFAULT 1,
-                    created_at TEXT DEFAULT (datetime('now')),
-                    FOREIGN KEY(tenant_id) REFERENCES tenants(id)
-                );
-                INSERT INTO tenant_users(id,tenant_id,username,password_hash,role,active,created_at)
-                    SELECT id,tenant_id,username,password_hash,role,active,created_at FROM tenant_users_old;
-                DROP TABLE tenant_users_old;
-            """)
-    except sqlite3.Error:
-        pass
-    for ddl in (
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_users_scoped ON tenant_users(tenant_id, username)",
-        "CREATE INDEX IF NOT EXISTS idx_tenant_users_username ON tenant_users(username)",
-    ):
-        try:
-            db.execute(ddl)
-        except sqlite3.Error:
-            pass
     db.commit()
     db.close()
 
@@ -503,30 +410,10 @@ def init_db(path=None, backup=True):
             OR lower(name) LIKE '%bankislami%' OR lower(name) LIKE '%dubai islamic%'
         )
     """)
-    # No default admin/admin123 style accounts are created any more; the first
-    # account is created by signup. Legacy databases get theirs disabled once a
-    # real user exists.
-    disable_seeded_default_users(db)
-    # Reports and the inventory recalculation scan these columns constantly.
-    for ddl in (
-        "CREATE INDEX IF NOT EXISTS idx_jl_entry ON journal_lines(entry_id)",
-        "CREATE INDEX IF NOT EXISTS idx_jl_account ON journal_lines(account_id)",
-        "CREATE INDEX IF NOT EXISTS idx_jl_account_name ON journal_lines(account_name)",
-        "CREATE INDEX IF NOT EXISTS idx_jl_party ON journal_lines(party_name)",
-        "CREATE INDEX IF NOT EXISTS idx_je_date ON journal_entries(date)",
-        "CREATE INDEX IF NOT EXISTS idx_je_status_type ON journal_entries(status, entry_type)",
-        "CREATE INDEX IF NOT EXISTS idx_sm_item ON stock_movements(item_id)",
-        "CREATE INDEX IF NOT EXISTS idx_sm_entry ON stock_movements(entry_id)",
-        # Voucher / tax document numbers must never repeat. On a legacy database
-        # that already contains duplicates this simply stays absent and the
-        # collision-checking allocator in _next_numbered_doc keeps things safe.
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_je_voucher_no ON journal_entries(voucher_no) WHERE voucher_no IS NOT NULL AND voucher_no <> ''",
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_je_tax_doc_no ON journal_entries(tax_doc_no) WHERE tax_doc_no IS NOT NULL AND tax_doc_no <> ''",
-    ):
-        try:
-            db.execute(ddl)
-        except sqlite3.Error:
-            pass
+    if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        defaults = [('admin','admin123','admin'),('accountant','accountant123','accountant'),('viewer','viewer123','viewer')]
+        db.executemany("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+            [(u,hash_password(p),r) for u,p,r in defaults])
     default_tax_rules = [
         ('standard_sales_tax','Standard Sales Tax','sales_tax',18,'Output Sales Tax Payable','2026-07-01','Default standard sales tax rate. Verify item-specific SRO/schedule before filing.'),
         ('zero_rated','Zero Rated','sales_tax',0,'Output Sales Tax Payable','2026-07-01','Zero-rated category.'),
@@ -543,98 +430,12 @@ def init_db(path=None, backup=True):
         INSERT OR IGNORE INTO tax_rules(code,label,rule_type,rate,account_name,effective_from,notes)
         VALUES(?,?,?,?,?,?,?)
     """, default_tax_rules)
-    db.commit()
-    # Reports used to repair the ledger on every GET. They no longer write, so
-    # the one-time catch-up for legacy databases happens here at startup.
-    try:
-        if db.execute("SELECT 1 FROM journal_entries LIMIT 1").fetchone():
-            backfill_tax_identity(db)
-            recalc_inventory_costs(db)
-            recalc_party_balances(db)
-            db.commit()
-    except sqlite3.Error:
-        db.rollback()
-    db.close()
+    db.commit(); db.close()
     if backup and path is None:
         ensure_daily_backup()
 
-def backfill_tax_identity(db):
-    """Give older tax vouchers their document number / UUID once, at startup,
-    instead of writing to the database from inside a report GET."""
-    rows = db.execute("""
-        SELECT id, date, tax_doc_type FROM journal_entries
-        WHERE COALESCE(tax_data,'') NOT IN ('','{}')
-          AND (COALESCE(tax_uuid,'')='' OR COALESCE(tax_doc_no,'')='')
-        ORDER BY date, id
-    """).fetchall()
-    for r in rows:
-        ensure_tax_identity(db, r['id'], r['tax_doc_type'] or 'invoice', r['date'])
-    return len(rows)
-
-PBKDF2_ROUNDS = int(os.environ.get('DATANURA_PBKDF2_ROUNDS', '200000'))
-
-def legacy_hash_password(password):
-    """Hash format used by builds before per-user salting. Kept only so that
-    existing users can still log in; their hash is upgraded on next login."""
-    return hashlib.sha256(('datanura-local-salt:' + str(password or '')).encode()).hexdigest()
-
-AI_LOG_KEEP = int(os.environ.get('DATANURA_AI_LOG_KEEP', '500'))
-
-def prune_ai_conversations(db):
-    """Raw chat text was retained forever. Keep only the most recent entries."""
-    try:
-        db.execute("""DELETE FROM ai_conversations WHERE id NOT IN (
-                          SELECT id FROM ai_conversations ORDER BY id DESC LIMIT ?)""", (AI_LOG_KEEP,))
-    except sqlite3.Error:
-        pass
-
 def hash_password(password):
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac('sha256', str(password or '').encode(), salt, PBKDF2_ROUNDS)
-    return f"pbkdf2${PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
-
-def verify_password(password, stored):
-    stored = str(stored or '')
-    if stored.startswith('pbkdf2$'):
-        try:
-            _, rounds, salt_hex, digest_hex = stored.split('$', 3)
-            digest = hashlib.pbkdf2_hmac('sha256', str(password or '').encode(), bytes.fromhex(salt_hex), int(rounds))
-            return hmac.compare_digest(digest.hex(), digest_hex)
-        except (ValueError, TypeError):
-            return False
-    return hmac.compare_digest(legacy_hash_password(password), stored)
-
-def password_needs_upgrade(stored):
-    return not str(stored or '').startswith('pbkdf2$')
-
-# Credentials that older builds seeded into every new database. New databases no
-# longer get them; existing ones are disabled by disable_seeded_default_users()
-# as soon as a real account exists.
-SEEDED_DEFAULTS = {'admin': 'admin123', 'accountant': 'accountant123', 'viewer': 'viewer123'}
-
-def disable_seeded_default_users(db):
-    """Deactivate leftover admin/admin123 style accounts, but never lock the
-    owner out: they are only disabled once another active user exists."""
-    rows = db.execute("SELECT id,username,password_hash,active FROM users").fetchall()
-    seeded_ids = [r['id'] for r in rows
-                  if r['username'] in SEEDED_DEFAULTS
-                  and int(r['active'] or 0)
-                  and verify_password(SEEDED_DEFAULTS[r['username']], r['password_hash'])]
-    if not seeded_ids:
-        return 0
-    real_users = [r for r in rows if int(r['active'] or 0) and r['id'] not in seeded_ids]
-    if not real_users:
-        return 0
-    db.executemany("UPDATE users SET active=0 WHERE id=?", [(i,) for i in seeded_ids])
-    return len(seeded_ids)
-
-def seeded_default_users_present(db):
-    try:
-        rows = db.execute("SELECT username,password_hash FROM users WHERE active=1").fetchall()
-    except sqlite3.Error:
-        return []
-    return [r['username'] for r in rows
-            if r['username'] in SEEDED_DEFAULTS and verify_password(SEEDED_DEFAULTS[r['username']], r['password_hash'])]
+    return hashlib.sha256(('datanura-local-salt:' + str(password or '')).encode()).hexdigest()
 
 _DB_INITIALIZED = False
 
@@ -646,72 +447,49 @@ def ensure_initialized():
         init_auth_db()
         _DB_INITIALIZED = True
 
-PUBLIC_PATHS = {'/api/auth/login', '/api/auth/signup', '/api/auth/logout'}
-ADMIN_PATHS = {'/api/reset-all', '/api/company', '/api/system/restore-backup',
-               '/api/month-end/close', '/api/year-end/close', '/api/system/repair-all'}
-
 def auth_context():
-    """Resolve the caller from the server-side session table. Role and tenant
-    come from the stored session, never from client supplied headers."""
-    try:
-        if not hasattr(g, '_auth_ctx'):
-            g._auth_ctx = _load_auth_context()
-        return g._auth_ctx
-    except RuntimeError:
-        # Called outside a request context (startup, CLI); nobody is signed in.
-        return None
-
-def _load_auth_context():
-    try:
-        token = (request.headers.get('X-Auth-Token') or '').strip()
-    except RuntimeError:
-        return None
-    if not token:
-        return None
-    try:
-        auth_db = get_auth_db()
+    tenant_id = request_tenant_id()
+    username = (request.headers.get('X-Username') or '').strip()
+    role = (request.headers.get('X-User-Role') or '').strip().lower()
+    token = (request.headers.get('X-Auth-Token') or '').strip()
+    if tenant_id and username and role in ('admin','accountant','viewer') and token == make_auth_token(tenant_id, username, role):
         try:
+            auth_db = get_auth_db()
             row = auth_db.execute(
-                "SELECT tenant_id,username,role,expires_at FROM sessions WHERE token_hash=?",
-                (token_digest(token),)
+                "SELECT id FROM tenant_users WHERE tenant_id=? AND username=? AND role=? AND active=1",
+                (tenant_id, username.lower(), role)
             ).fetchone()
-        finally:
             auth_db.close()
-    except sqlite3.Error:
-        return None
-    if not row:
-        return None
-    if str(row['expires_at'] or '') < datetime.datetime.now().isoformat(timespec='seconds'):
-        destroy_session(token)
-        return None
-    role = (row['role'] or '').strip().lower()
-    if role not in ('admin', 'accountant', 'viewer'):
-        return None
-    return {'tenant_id': safe_tenant_id(row['tenant_id'] or ''), 'username': row['username'], 'role': role}
+            if row:
+                return {'tenant_id': tenant_id, 'username': username, 'role': role}
+        except Exception:
+            return None
+    return None
 
 def current_role():
     ctx = auth_context()
-    return ctx['role'] if ctx else ''
+    if ctx:
+        return ctx['role']
+    if request_tenant_id():
+        return ''
+    role=(request.headers.get('X-User-Role') or '').lower()
+    return role if role in ('admin','accountant','viewer') else ''
 
 def can_write():
     return current_role() in ('admin','accountant')
 
 @app.before_request
 def enforce_roles():
-    path = request.path
-    if request.method == 'OPTIONS':
+    path=request.path
+    if request.method in ('GET','HEAD','OPTIONS') or path in ('/api/auth/login','/api/auth/signup'):
         return None
-    if not path.startswith('/api/'):
-        return None
-    if path in PUBLIC_PATHS:
-        return None
-    if not auth_context():
-        return jsonify({'error':'Login required'}),401
-    if request.method in ('GET','HEAD'):
-        return None
-    if path == '/api/auth/change-password':
-        return None  # every signed-in user may change their own password
-    if path.startswith('/api/auth/users') or path in ADMIN_PATHS:
+    if path == '/api/company':
+        db=get_db()
+        has_company=db.execute("SELECT id FROM company LIMIT 1").fetchone()
+        db.close()
+        if not has_company:
+            return None
+    if path.startswith('/api/auth/users') or path in ('/api/reset-all','/api/company','/api/system/restore-backup','/api/month-end/close'):
         if current_role() != 'admin':
             return jsonify({'error':'Admin role required'}),403
     elif not can_write():
@@ -719,7 +497,7 @@ def enforce_roles():
     return None
 
 def make_backup(label='backup'):
-    tenant_id = effective_tenant_id()
+    tenant_id = request_tenant_id()
     backup_dir=backup_dir_for_tenant(tenant_id)
     os.makedirs(backup_dir,exist_ok=True)
     safe_label = re.sub(r'[^a-zA-Z0-9_-]+','-',label).strip('-') or 'backup'
@@ -747,44 +525,15 @@ def ensure_daily_backup():
     shutil.copy2(DB,dest)
     return dest
 
-def _next_numbered_doc(db, column, prefix, year):
-    """Next free number in a PREFIX-YYYY-NNNNN series.
-
-    Uses the highest existing suffix (not a row count) so that voided, reversed
-    or deleted vouchers can never make a number repeat, and re-checks for a
-    collision before handing the number back.
-    """
-    pattern = f"{prefix}-{year}-%"
-    rows = db.execute(
-        f"SELECT {column} AS v FROM journal_entries WHERE {column} LIKE ?", (pattern,)
-    ).fetchall()
-    highest = 0
-    for r in rows:
-        try:
-            highest = max(highest, int(str(r['v']).rsplit('-', 1)[1]))
-        except (ValueError, IndexError):
-            continue
-    n = highest + 1
-    while db.execute(f"SELECT 1 FROM journal_entries WHERE {column}=? LIMIT 1",
-                     (f"{prefix}-{year}-{n:05d}",)).fetchone():
-        n += 1
-    return f"{prefix}-{year}-{n:05d}"
-
-def _year_of(value):
-    try:
-        return datetime.date.fromisoformat(str(value)).year
-    except (ValueError, TypeError):
-        return datetime.date.today().year
-
-def next_voucher_no(db, entry_type, entry_date=None):
+def next_voucher_no(db, entry_type):
     prefix = {
         'purchase':'PV', 'sale':'SV', 'receipt':'RV', 'payment':'PAY',
         'expense':'EX', 'salary':'SAL', 'asset':'FA', 'opening':'OB',
         'reversal':'REV', 'closing':'CL', 'transfer':'TRF'
     }.get(entry_type or '', 'JV')
-    # Year comes from the entry date, so a back dated voucher is numbered in its
-    # own year instead of the year the operator happened to type it in.
-    return _next_numbered_doc(db, 'voucher_no', prefix, _year_of(entry_date) if entry_date else datetime.date.today().year)
+    yr = datetime.date.today().year
+    n = db.execute("SELECT COUNT(*) FROM journal_entries WHERE voucher_no LIKE ?", (f"{prefix}-{yr}-%",)).fetchone()[0] + 1
+    return f"{prefix}-{yr}-{n:05d}"
 
 def next_tax_doc_no(db, doc_type, doc_date=None):
     prefix = {
@@ -793,10 +542,15 @@ def next_tax_doc_no(db, doc_type, doc_date=None):
         'credit_note': 'TCN',
         'adjustment_note': 'TAN',
     }.get((doc_type or '').strip(), 'TINV')
-    return _next_numbered_doc(db, 'tax_doc_no', prefix, _year_of(doc_date) if doc_date else datetime.date.today().year)
+    try:
+        yr = datetime.date.fromisoformat(str(doc_date)).year if doc_date else datetime.date.today().year
+    except Exception:
+        yr = datetime.date.today().year
+    n = db.execute("SELECT COUNT(*) FROM journal_entries WHERE tax_doc_no LIKE ?", (f"{prefix}-{yr}-%",)).fetchone()[0] + 1
+    return f"{prefix}-{yr}-{n:05d}"
 
 def tax_uuid_for(voucher_no, entry_id):
-    tenant = effective_tenant_id() or 'local'
+    tenant = request_tenant_id() or 'local'
     raw = f"{tenant}:{voucher_no or ''}:{entry_id or ''}"
     h = hashlib.sha256(raw.encode()).hexdigest()
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
@@ -834,15 +588,13 @@ def ensure_period_open(db, entry_date):
         raise ValueError(f'Period locked till {lock}. Is date par posting allowed nahi.')
 
 def validate_posting_date(db, entry_date):
-    """Back dating is normal accounting work and is allowed, as long as the
-    period is still open. Future dating is what must be blocked."""
     try:
         parsed = datetime.date.fromisoformat(str(entry_date))
     except Exception:
-        raise ValueError('Entry date ghalat hai. Format YYYY-MM-DD hona chahiye.')
+        raise ValueError('Entry date ghalat hai.')
     today = datetime.date.today()
-    if parsed > today:
-        raise ValueError(f'Future date posting allowed nahi. Aaj ki date {today.isoformat()} ya us se pehle ki date use karein.')
+    if parsed < today:
+        raise ValueError(f'Back date posting allowed nahi. Aaj ki date {today.isoformat()} ya future date use karein.')
     ensure_period_open(db, parsed.isoformat())
     return parsed.isoformat()
 
@@ -1121,9 +873,10 @@ def party_looks_like_selected_item(txn):
     party_suffixes = {'trader','store','customer','enterprises','enterprise','company','shop','mart','client'}
     if party_words & party_suffixes:
         return False
-    # Only an exact match is safe here. The old 70%-word-overlap rule silently
-    # turned real credit sales into cash sales and wiped the receivable.
-    return party_norm == item_norm
+    if party_norm == item_norm:
+        return True
+    shared = sum(1 for w in item_words if w in party_words)
+    return bool(item_words) and shared >= max(1, math.ceil(len(item_words) * 0.7))
 
 def sync_transaction_items(txn):
     items = transaction_stock_items(txn)
@@ -1518,8 +1271,7 @@ def apply_tax_to_transaction(db, txn):
         if summary['sales_tax'] > 0:
             lines.append({'account': summary['sales_tax_account'], 'debit': summary['sales_tax'], 'credit': 0})
         if summary['fed'] > 0:
-            # FED is not recoverable, so it forms part of the cost of what was bought.
-            lines.append({'account': debit_acc, 'debit': summary['fed'], 'credit': 0})
+            lines.append({'account': 'Purchase / COGS', 'debit': summary['fed'], 'credit': 0})
         lines.append({'account': credit_acc, 'debit': 0, 'credit': summary['net_payable']})
         if summary['wht_amount'] > 0:
             lines.append({'account': summary['wht_account'], 'debit': 0, 'credit': summary['wht_amount']})
@@ -1635,16 +1387,9 @@ def party_precheck(db, txn):
     return None
 
 def name_sim(a, b):
-    a, b = str(a or '').lower().strip(), str(b or '').lower().strip()
-    if not a or not b: return 0.0
+    a, b = a.lower().strip(), b.lower().strip()
     if a == b: return 1.0
-    # Containment only counts as a near-match when the names are close in
-    # length. Otherwise "Chair" blocked "Office Chair Executive" from ever
-    # being created as its own item.
-    if a in b or b in a:
-        ratio = min(len(a), len(b)) / max(len(a), len(b), 1)
-        if ratio >= 0.80:
-            return 0.95
+    if a in b or b in a: return 0.95
     compact_a = a.replace(' ','')
     compact_b = b.replace(' ','')
     seq = difflib.SequenceMatcher(None, compact_a, compact_b).ratio()
@@ -1887,19 +1632,13 @@ def merge_duplicate_stock_items(db):
         db.execute("UPDATE items SET qty_on_hand=?, purchase_rate=? WHERE id=?",
             (total_qty, rate, master['id']))
 
-def recalc_inventory_costs(db, respect_lock=True):
-    """Rebuild weighted-average inventory costs and account balances.
-
-    Entries dated inside a closed (locked) period are never rewritten, so a
-    month that has been closed keeps the numbers it was closed with.
-    """
-    lock = locked_until(db) if respect_lock else ''
+def recalc_inventory_costs(db):
     sale_costs = {}
     for item in db.execute("SELECT id FROM items WHERE is_service=0 ORDER BY id").fetchall():
         qty = 0.0
         value = 0.0
         moves = db.execute("""
-            SELECT sm.*, je.entry_type, je.date AS entry_date
+            SELECT sm.*, je.entry_type
             FROM stock_movements sm
             JOIN journal_entries je ON je.id=sm.entry_id
             WHERE sm.item_id=? AND je.status='posted'
@@ -1908,27 +1647,20 @@ def recalc_inventory_costs(db, respect_lock=True):
         for m in moves:
             mqty = float(m['qty'] or 0)
             rate = float(m['rate'] or 0)
-            frozen = bool(lock) and str(m['entry_date'] or '') <= lock
             if m['movement_type'] == 'in':
                 qty += mqty
                 value += mqty * rate
             else:
                 avg = value / qty if qty > 0 else rate
-                if frozen:
-                    # Keep the cost this closed-period entry was posted with.
-                    avg = rate or avg
                 cost = round(mqty * avg, 2)
-                if not frozen:
-                    db.execute("UPDATE stock_movements SET rate=? WHERE id=?", (avg, m['id']))
-                    if m['entry_type'] == 'sale':
-                        sale_costs[m['entry_id']] = sale_costs.get(m['entry_id'], 0) + cost
+                db.execute("UPDATE stock_movements SET rate=? WHERE id=?", (avg, m['id']))
+                if m['entry_type'] == 'sale':
+                    sale_costs[m['entry_id']] = sale_costs.get(m['entry_id'], 0) + cost
                 qty -= mqty
                 value -= cost
-                if qty <= 0:
-                    qty = max(qty, 0.0)
-                    value = 0.0
-                elif value < 0:
-                    value = 0.0
+                if qty < 0:
+                    qty = 0
+                    value = 0
         avg_rate = value / qty if qty > 0 else 0
         db.execute("UPDATE items SET qty_on_hand=?, purchase_rate=? WHERE id=?", (round(qty,4), round(avg_rate,4), item['id']))
     cogs_id = get_or_create_account(db,'Purchase / COGS','Expense')
@@ -1981,7 +1713,7 @@ def reconcile_stock_gl(db):
     adj_id = get_or_create_account(db, 'Stock Valuation Adjustment', 'Equity')
     eid = db.execute(
         "INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no,original_text) VALUES(?,?,?,?,?,?)",
-        (today, marker, 'adjustment', abs(diff), next_voucher_no(db, 'adjustment', today), json.dumps({'stock_value': stock_value, 'stock_gl_before': gl_value, 'difference': diff}))
+        (today, marker, 'adjustment', abs(diff), next_voucher_no(db, 'adjustment'), json.dumps({'stock_value': stock_value, 'stock_gl_before': gl_value, 'difference': diff}))
     ).lastrowid
     if diff > 0:
         lines = [
@@ -2085,41 +1817,31 @@ EXAMPLES:
 "5 Product Customer ko sale kia @ 6000 each" -> {"intent":"sale","understood":true,"missing_fields":[],"clarification_needed":null,"transaction":{"description":"Sale 5 Product to Customer @Rs.6000/pc","type":"sale","party":"Customer","party_type":"customer","item":"Product","qty":5,"unit":"pcs","rate":6000,"total":30000,"via":"credit","bank_name":null,"journal_lines":[{"account":"Customer Ledger","debit":30000,"credit":0},{"account":"Sales Revenue","debit":0,"credit":30000}]}}
 Return ONLY JSON."""
 
-# Model ids are overridable so a provider deprecation does not need a code change.
-AI_MODEL_IDS = {
-    'gemini':   os.environ.get('DATANURA_GEMINI_MODEL',   'gemini-1.5-flash'),
-    'claude':   os.environ.get('DATANURA_CLAUDE_MODEL',   'claude-sonnet-5'),
-    'deepseek': os.environ.get('DATANURA_DEEPSEEK_MODEL', 'deepseek-chat'),
-    'gpt4':     os.environ.get('DATANURA_OPENAI_MODEL',   'gpt-4o'),
-    'mistral':  os.environ.get('DATANURA_MISTRAL_MODEL',  'mistral-small-latest'),
-    'grok':     os.environ.get('DATANURA_GROK_MODEL',     'grok-beta'),
-}
-
 def call_ai(msg, model, api_key, ctx=''):
     full = (f"Previous: {ctx}\n\n" if ctx else '') + msg
     if model in ('gemini','gemini-flash'):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL_IDS['gemini']}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
         payload = {"contents":[{"parts":[{"text":SYSTEM_PROMPT+"\n\nUser: "+full}]}],"generationConfig":{"temperature":0.1,"maxOutputTokens":1500}}
         headers = {"Content-Type":"application/json"}
     elif model == 'claude':
         url = "https://api.anthropic.com/v1/messages"
-        payload = {"model":AI_MODEL_IDS['claude'],"max_tokens":1500,"system":SYSTEM_PROMPT,"messages":[{"role":"user","content":full}]}
+        payload = {"model":"claude-sonnet-4-20250514","max_tokens":1500,"system":SYSTEM_PROMPT,"messages":[{"role":"user","content":full}]}
         headers = {"Content-Type":"application/json","x-api-key":api_key,"anthropic-version":"2023-06-01"}
     elif model == 'deepseek':
         url = "https://api.deepseek.com/v1/chat/completions"
-        payload = {"model":AI_MODEL_IDS['deepseek'],"messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
+        payload = {"model":"deepseek-chat","messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
         headers = {"Content-Type":"application/json","Authorization":f"Bearer {api_key}"}
     elif model == 'gpt4':
         url = "https://api.openai.com/v1/chat/completions"
-        payload = {"model":AI_MODEL_IDS['gpt4'],"messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
+        payload = {"model":"gpt-4o","messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
         headers = {"Content-Type":"application/json","Authorization":f"Bearer {api_key}"}
     elif model == 'mistral':
         url = "https://api.mistral.ai/v1/chat/completions"
-        payload = {"model":AI_MODEL_IDS['mistral'],"messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
+        payload = {"model":"mistral-small-latest","messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
         headers = {"Content-Type":"application/json","Authorization":f"Bearer {api_key}"}
     elif model == 'grok':
         url = "https://api.x.ai/v1/chat/completions"
-        payload = {"model":AI_MODEL_IDS['grok'],"messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
+        payload = {"model":"grok-beta","messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":full}],"temperature":0.1,"max_tokens":1500}
         headers = {"Content-Type":"application/json","Authorization":f"Bearer {api_key}"}
     else:
         return None, "Unknown model"
@@ -2285,17 +2007,10 @@ def force_transaction_bank_from_text(parsed, text, bank_names=None):
     parsed['transaction'] = txn
     return parsed
 
-def like_escape(value):
-    """Escape LIKE wildcards so a search for '100%' does not match everything."""
-    return str(value or '').replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-
 def parse_num(value):
     if value is None:
         return 0.0
-    try:
-        return float(str(value).replace(',', '').strip())
-    except (TypeError, ValueError):
-        return 0.0
+    return float(str(value).replace(',', '').strip())
 
 def money_value(number, unit=''):
     num = parse_num(number)
@@ -2901,29 +2616,21 @@ def company():
     db = get_db()
     if request.method == 'POST':
         d  = request.json
-        ex = db.execute("SELECT id,api_key FROM company LIMIT 1").fetchone()
-        # An empty api_key in the payload means "leave it as it is", so that the
-        # masked value the UI receives can never blank out a saved key.
-        new_key = (d.get('api_key') or '').strip()
+        ex = db.execute("SELECT id FROM company LIMIT 1").fetchone()
         if ex:
-            api_key = new_key or (ex['api_key'] or '')
             db.execute("UPDATE company SET name=?,ntn=?,business_types=?,ai_model=?,api_key=?,language=?,allow_negative_cash=?,default_tax_rate=?,fiscal_year_start=? WHERE id=?",
                 (d['name'],d.get('ntn',''),json.dumps(d.get('business_types',[])),
-                 d.get('ai_model','gemini'),api_key,d.get('language','en'),
+                 d.get('ai_model','gemini'),d.get('api_key',''),d.get('language','en'),
                  1 if d.get('allow_negative_cash') else 0,float(d.get('default_tax_rate') or 0),d.get('fiscal_year_start','01-01'),ex['id']))
         else:
             db.execute("INSERT INTO company(name,ntn,business_types,ai_model,api_key,language,allow_negative_cash,default_tax_rate,fiscal_year_start) VALUES(?,?,?,?,?,?,?,?,?)",
                 (d['name'],d.get('ntn',''),json.dumps(d.get('business_types',[])),
-                 d.get('ai_model','gemini'),new_key,d.get('language','en'),
+                 d.get('ai_model','gemini'),d.get('api_key',''),d.get('language','en'),
                  1 if d.get('allow_negative_cash') else 0,float(d.get('default_tax_rate') or 0),d.get('fiscal_year_start','01-01')))
         db.commit(); db.close(); return jsonify({'ok':True})
     row = db.execute("SELECT * FROM company LIMIT 1").fetchone()
     if row:
         r = dict(row); r['business_types'] = json.loads(r.get('business_types','[]'))
-        # Never hand the stored AI key back to the browser; the server uses it directly.
-        stored_key = (r.get('api_key') or '').strip()
-        r['api_key'] = ''
-        r['api_key_set'] = bool(stored_key)
         db.close(); return jsonify(r)
     db.close(); return jsonify(None)
 
@@ -2939,35 +2646,8 @@ def auth_user_payload(tenant_id, username, role, user_id=None):
         'active': 1,
         'tenant_id': tenant_id,
         'company_id': tenant_id,
-        'token': create_session(tenant_id, username, role),
+        'token': make_auth_token(tenant_id, username, role),
     }
-
-MIN_PASSWORD_LEN = 8
-
-def password_policy_error(password):
-    if len(str(password or '')) < MIN_PASSWORD_LEN:
-        return f'Password kam az kam {MIN_PASSWORD_LEN} characters ka hona chahiye.'
-    return None
-
-# Simple in-process throttle so password guessing is not free.
-_LOGIN_ATTEMPTS = {}
-LOGIN_MAX_ATTEMPTS = int(os.environ.get('DATANURA_LOGIN_MAX_ATTEMPTS', '10'))
-LOGIN_WINDOW_SECONDS = int(os.environ.get('DATANURA_LOGIN_WINDOW_SECONDS', '300'))
-
-def login_throttled(key):
-    now = datetime.datetime.now().timestamp()
-    hits = [t for t in _LOGIN_ATTEMPTS.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
-    _LOGIN_ATTEMPTS[key] = hits
-    return len(hits) >= LOGIN_MAX_ATTEMPTS
-
-def record_login_failure(key):
-    now = datetime.datetime.now().timestamp()
-    _LOGIN_ATTEMPTS.setdefault(key, []).append(now)
-    if len(_LOGIN_ATTEMPTS) > 5000:
-        _LOGIN_ATTEMPTS.clear()
-
-def clear_login_failures(key):
-    _LOGIN_ATTEMPTS.pop(key, None)
 
 @app.route('/api/auth/signup', methods=['POST'])
 def auth_signup():
@@ -2977,9 +2657,6 @@ def auth_signup():
     password = d.get('password') or ''
     if not company_name or not username or not password:
         return jsonify({'error':'Company name, email/username aur password zaroori hain'}),400
-    policy_error = password_policy_error(password)
-    if policy_error:
-        return jsonify({'error':policy_error}),400
     base = safe_tenant_id(username.split('@')[0] or company_name)
     digest = hashlib.sha1(f'{username}:{company_name}'.encode()).hexdigest()[:10]
     tenant_id = safe_tenant_id(f'{base}-{digest}')
@@ -3025,92 +2702,23 @@ def auth_login():
     d=request.json or {}
     username=(d.get('username') or d.get('email') or '').strip().lower()
     password=d.get('password') or ''
-    throttle_key=f"{request.remote_addr or '-'}|{username}"
-    if login_throttled(throttle_key):
-        return jsonify({'error':'Bohat zyada ghalat attempts. Thori der baad dobara koshish karein.'}),429
-
     auth_db = get_auth_db()
-    try:
-        candidates = auth_db.execute(
-            "SELECT id,tenant_id,username,password_hash,role,active FROM tenant_users WHERE username=?",
-            (username,)
-        ).fetchall()
-        row = next((r for r in candidates if verify_password(password, r['password_hash'])), None)
-        if row and password_needs_upgrade(row['password_hash']):
-            auth_db.execute("UPDATE tenant_users SET password_hash=? WHERE id=?", (hash_password(password), row['id']))
-            auth_db.commit()
-    finally:
-        auth_db.close()
+    row = auth_db.execute(
+        "SELECT id,tenant_id,username,role,active FROM tenant_users WHERE username=? AND password_hash=?",
+        (username, hash_password(password))
+    ).fetchone()
+    auth_db.close()
     if row:
         if not row['active']:
-            record_login_failure(throttle_key)
             return jsonify({'error':'User disabled hai'}),401
-        clear_login_failures(throttle_key)
         return jsonify({'ok':True,'user':auth_user_payload(row['tenant_id'], row['username'], row['role'], row['id'])})
 
-    # Single-company / local install: users live in the company database itself.
     db=get_db()
-    try:
-        local=db.execute("SELECT id,username,password_hash,role,active FROM users WHERE username=?", (username,)).fetchone()
-        if not local or not verify_password(password, local['password_hash']) or not local['active']:
-            record_login_failure(throttle_key)
-            return jsonify({'error':'Username ya password ghalat hai'}),401
-        if password_needs_upgrade(local['password_hash']):
-            db.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(password), local['id']))
-            db.commit()
-        weak = username in SEEDED_DEFAULTS and verify_password(SEEDED_DEFAULTS[username], local['password_hash'])
-    finally:
-        db.close()
-    clear_login_failures(throttle_key)
-    payload = auth_user_payload('', local['username'], local['role'], local['id'])
-    payload['must_change_password'] = bool(weak)
-    return jsonify({'ok':True,'user':payload,'must_change_password':bool(weak)})
-
-@app.route('/api/auth/logout',methods=['POST'])
-def auth_logout():
-    destroy_session((request.headers.get('X-Auth-Token') or '').strip())
-    return jsonify({'ok':True})
-
-@app.route('/api/auth/change-password',methods=['POST'])
-def auth_change_password():
-    ctx=auth_context()
-    d=request.json or {}
-    current=d.get('current_password') or ''
-    new=d.get('new_password') or ''
-    err=password_policy_error(new)
-    if err:
-        return jsonify({'error':err}),400
-    username=(ctx['username'] or '').strip().lower()
-    tenant_id=ctx['tenant_id']
-
-    db=get_db()
-    try:
-        row=db.execute("SELECT id,password_hash FROM users WHERE lower(username)=?", (username,)).fetchone()
-        if row and not verify_password(current, row['password_hash']):
-            return jsonify({'error':'Purana password ghalat hai'}),400
-        new_hash=hash_password(new)
-        if row:
-            db.execute("UPDATE users SET password_hash=? WHERE id=?", (new_hash, row['id']))
-            db.commit()
-    finally:
-        db.close()
-
-    if tenant_id:
-        auth_db=get_auth_db()
-        try:
-            trow=auth_db.execute("SELECT id,password_hash FROM tenant_users WHERE tenant_id=? AND username=?",
-                                 (tenant_id, username)).fetchone()
-            if trow:
-                if not verify_password(current, trow['password_hash']):
-                    return jsonify({'error':'Purana password ghalat hai'}),400
-                auth_db.execute("UPDATE tenant_users SET password_hash=? WHERE id=?", (new_hash, trow['id']))
-            # Every other session for this user is invalidated on password change.
-            auth_db.execute("DELETE FROM sessions WHERE tenant_id=? AND username=? AND token_hash<>?",
-                            (tenant_id, username, token_digest((request.headers.get('X-Auth-Token') or '').strip())))
-            auth_db.commit()
-        finally:
-            auth_db.close()
-    return jsonify({'ok':True})
+    row=db.execute("SELECT id,username,role,active FROM users WHERE username=? AND password_hash=?", (username,hash_password(password))).fetchone()
+    db.close()
+    if not row or not row['active']:
+        return jsonify({'error':'Username ya password ghalat hai'}),401
+    return jsonify({'ok':True,'user':dict(row)})
 
 @app.route('/api/auth/users',methods=['GET','POST'])
 def auth_users():
@@ -3122,32 +2730,18 @@ def auth_users():
         role=d.get('role') or 'viewer'
         if not username or not password or role not in ('admin','accountant','viewer'):
             db.close(); return jsonify({'error':'Username, password aur valid role zaroori hain'}),400
-        policy_error=password_policy_error(password)
-        if policy_error:
-            db.close(); return jsonify({'error':policy_error}),400
         try:
-            pw_hash=hash_password(password)
-            db.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",(username,pw_hash,role))
+            db.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",(username,hash_password(password),role))
             db.commit()
-            tenant_id = effective_tenant_id()
+            tenant_id = request_tenant_id()
             if tenant_id:
                 auth_db = get_auth_db()
-                try:
-                    # Scoped to this tenant only — never clobber the same username in another tenant.
-                    existing = auth_db.execute(
-                        "SELECT id FROM tenant_users WHERE tenant_id=? AND username=?",
-                        (tenant_id, username.lower())).fetchone()
-                    if existing:
-                        auth_db.execute(
-                            "UPDATE tenant_users SET password_hash=?,role=?,active=1 WHERE id=?",
-                            (pw_hash, role, existing['id']))
-                    else:
-                        auth_db.execute(
-                            "INSERT INTO tenant_users(tenant_id,username,password_hash,role,active) VALUES(?,?,?,?,1)",
-                            (tenant_id, username.lower(), pw_hash, role))
-                    auth_db.commit()
-                finally:
-                    auth_db.close()
+                auth_db.execute(
+                    "INSERT OR REPLACE INTO tenant_users(tenant_id,username,password_hash,role,active) VALUES(?,?,?,?,1)",
+                    (tenant_id, username.lower(), hash_password(password), role)
+                )
+                auth_db.commit()
+                auth_db.close()
             db.close(); return jsonify({'ok':True})
         except Exception as e:
             db.rollback(); db.close(); return jsonify({'error':str(e)}),400
@@ -3166,17 +2760,11 @@ def auth_user_delete(user_id):
             db.close(); return jsonify({'error':'Last active admin delete/disable nahi ho sakta'}),400
     db.execute("UPDATE users SET active=0 WHERE id=?", (user_id,))
     db.commit(); db.close()
-    tenant_id = effective_tenant_id()
-    auth_db = get_auth_db()
-    try:
-        if tenant_id:
-            auth_db.execute("UPDATE tenant_users SET active=0 WHERE tenant_id=? AND username=?",
-                            (tenant_id, user['username'].lower()))
-        # A disabled user must lose their live sessions immediately.
-        auth_db.execute("DELETE FROM sessions WHERE tenant_id=? AND username=?",
-                        (tenant_id, user['username'].lower()))
+    tenant_id = request_tenant_id()
+    if tenant_id:
+        auth_db = get_auth_db()
+        auth_db.execute("UPDATE tenant_users SET active=0 WHERE tenant_id=? AND username=?", (tenant_id, user['username']))
         auth_db.commit()
-    finally:
         auth_db.close()
     return jsonify({'ok':True})
 
@@ -3185,15 +2773,12 @@ def ai_chat():
     d       = request.json
     msg     = d.get('message','').strip()
     model   = d.get('model','gemini')
+    api_key = (d.get('api_key','') or '').strip() or server_api_key_for_model(model)
     history = d.get('history',[])
     if not msg:    return jsonify({'error':'Empty message'}),400
     db_ctx = get_db()
     banks = bank_account_names(db_ctx)
-    co = db_ctx.execute("SELECT language,business_types,api_key,ai_model FROM company LIMIT 1").fetchone()
-    # Key precedence: explicit request key -> key saved by this company -> server env key.
-    api_key = ((d.get('api_key','') or '').strip()
-               or ((co['api_key'] or '').strip() if co else '')
-               or server_api_key_for_model(model))
+    co = db_ctx.execute("SELECT language,business_types FROM company LIMIT 1").fetchone()
     lang = (co['language'] if co else 'en') or 'en'
     try:
         business_types = json.loads(co['business_types'] or '[]') if co else []
@@ -3231,7 +2816,6 @@ def ai_chat():
         db = get_db()
         cid = db.execute("INSERT INTO ai_conversations(user_message,ai_response,entry_data) VALUES(?,?,?)",
             (msg,'LOCAL_PARSER',json.dumps(parsed))).lastrowid
-        prune_ai_conversations(db)
         db.commit(); db.close()
         parsed['conversation_id'] = cid
         return jsonify(parsed)
@@ -3300,7 +2884,6 @@ def ai_chat():
     db = get_db()
     cid = db.execute("INSERT INTO ai_conversations(user_message,ai_response,entry_data) VALUES(?,?,?)",
         (msg,text,json.dumps(parsed))).lastrowid
-    prune_ai_conversations(db)
     db.commit(); db.close()
     parsed['conversation_id'] = cid
     return jsonify(parsed)
@@ -3371,14 +2954,12 @@ def post_entry():
                          {'account':'Sales Revenue','debit':0,'credit':total_amt}]
             elif txn_type_fix == 'payment':
                 cr = cr_bank or 'Cash in Hand'
-                dr = (party + ' Ledger') if party else 'Accounts Payable'
-                lines = [{'account':dr,'debit':total_amt,'credit':0},
+                lines = [{'account':party + ' Ledger','debit':total_amt,'credit':0},
                          {'account':cr,'debit':0,'credit':total_amt}]
             elif txn_type_fix == 'receipt':
                 dr = cr_bank or 'Cash in Hand'
-                cr = (party + ' Ledger') if party else 'Accounts Receivable'
                 lines = [{'account':dr,'debit':total_amt,'credit':0},
-                         {'account':cr,'debit':0,'credit':total_amt}]
+                         {'account':party + ' Ledger','debit':0,'credit':total_amt}]
             elif txn_type_fix == 'salary':
                 cr = cr_bank or 'Cash in Hand'
                 lines = [{'account':'Salaries Expense','debit':total_amt,'credit':0},
@@ -3428,10 +3009,10 @@ def post_entry():
                         cr_amt = float(line.get('credit',0))
                         available = float(acc_row['balance']) if acc_row else 0.0
                         if available < cr_amt:
-                            # the enclosing finally: closes the connection
+                            db.close()
                             return jsonify({'error': f'Insufficient balance! {acc_name} available: ₨{available:,.0f}, required: ₨{cr_amt:,.0f}, shortfall: ₨{cr_amt-available:,.0f}'}), 400
 
-        vno = next_voucher_no(db, txn.get('type',''), today)
+        vno = next_voucher_no(db, txn.get('type',''))
         wht_meta = {
             'wht_certificate_no': (txn.get('wht_certificate_no') or d.get('wht_certificate_no') or '').strip(),
             'wht_cpr_no': (txn.get('wht_cpr_no') or d.get('wht_cpr_no') or '').strip(),
@@ -3534,29 +3115,24 @@ def post_entry():
 @app.route('/api/dashboard')
 def dashboard():
     db    = get_db()
+    recalc_inventory_costs(db)
+    recalc_party_balances(db)
+    db.commit()
     today = datetime.date.today().isoformat()
     mo    = datetime.date.today().replace(day=1).isoformat()
     def sc(sql,*a):
         r=db.execute(sql,a).fetchone(); return float(r[0]) if r and r[0] else 0.0
 
     t_sales  = sc("SELECT COALESCE(SUM(jl.credit-jl.debit),0) FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id WHERE je.status='posted' AND jl.account_name='Sales Revenue' AND je.date=?",today)
-    t_pur    = sc("SELECT COALESCE(SUM(sm.qty*sm.rate),0) FROM stock_movements sm JOIN journal_entries je ON sm.entry_id=je.id WHERE je.status='posted' AND sm.movement_type='in' AND je.entry_type='purchase' AND je.date=?",today)
+    t_pur    = sc("SELECT COALESCE(SUM(sm.qty*sm.rate),0) FROM stock_movements sm JOIN journal_entries je ON sm.entry_id=je.id WHERE je.status='posted' AND sm.movement_type='in' AND je.entry_type='purchase' AND sm.date=?",today)
     m_sales  = sc("SELECT COALESCE(SUM(jl.credit-jl.debit),0) FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id WHERE je.status='posted' AND jl.account_name='Sales Revenue' AND je.date>=?",mo)
     cogs     = sc("SELECT COALESCE(SUM(jl.debit-jl.credit),0) FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id JOIN accounts a ON jl.account_id=a.id WHERE a.name='Purchase / COGS' AND je.status='posted' AND je.date>=?",mo)
     m_expense = sc("SELECT COALESCE(SUM(jl.debit-jl.credit),0) FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id JOIN accounts a ON jl.account_id=a.id WHERE je.status='posted' AND a.type='Expense' AND a.name NOT IN ('Purchase / COGS') AND je.date>=?",mo)
     gross_profit = m_sales - cogs
     net_profit = gross_profit - m_expense
     stk_val  = sc("SELECT COALESCE(SUM(qty_on_hand*purchase_rate),0) FROM items WHERE is_service=0")
-    # parties.balance is stored credit-positive for vendors and debit-positive for
-    # everyone else. A party must land in exactly one bucket, decided by the sign
-    # of its own balance — counting 'both' parties in both buckets double counted
-    # every single balance.
-    recv     = sc("""SELECT COALESCE(SUM(CASE WHEN type='vendor' THEN -balance ELSE balance END),0)
-                     FROM parties
-                     WHERE (type='vendor' AND balance<0) OR (type<>'vendor' AND balance>0)""")
-    payb     = sc("""SELECT COALESCE(SUM(CASE WHEN type='vendor' THEN balance ELSE -balance END),0)
-                     FROM parties
-                     WHERE (type='vendor' AND balance>0) OR (type<>'vendor' AND balance<0)""")
+    recv     = sc("SELECT COALESCE(SUM(balance),0) FROM parties WHERE type IN ('customer','both') AND balance>0")
+    payb     = sc("SELECT COALESCE(SUM(balance),0) FROM parties WHERE type IN ('vendor','both') AND balance>0")
 
     banks = {r['name']:float(r['balance']) for r in bank_account_rows(db)}
     total_cash = sum(banks.values())
@@ -3609,7 +3185,7 @@ def ledger():
     pty = request.args.get('party','')
     lim = int(request.args.get('limit',200))
     if acc:
-        rows = db.execute("SELECT jl.*,je.date,je.description,je.entry_type,je.status FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id WHERE je.status='posted' AND jl.account_name LIKE ? ESCAPE '\\' ORDER BY je.date ASC,jl.id ASC LIMIT ?",(f'%{like_escape(acc)}%',lim)).fetchall()
+        rows = db.execute("SELECT jl.*,je.date,je.description,je.entry_type,je.status FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id WHERE je.status='posted' AND jl.account_name LIKE ? ORDER BY je.date ASC,jl.id ASC LIMIT ?",(f'%{acc}%',lim)).fetchall()
     elif pty:
         rows = db.execute("SELECT jl.*,je.date,je.description,je.entry_type FROM journal_lines jl JOIN journal_entries je ON jl.entry_id=je.id WHERE je.status='posted' AND (jl.party_name=? OR jl.account_name LIKE ?) ORDER BY je.date ASC,jl.id ASC LIMIT ?",(pty,f'%{pty} Ledger%',lim)).fetchall()
     else:
@@ -3635,7 +3211,7 @@ def reverse_entry(db, eid, reversal_date=None):
         tax_data['reversal_of_type'] = entry['entry_type']
         tax_data['reversal_of_voucher'] = entry['voucher_no']
     rev_id = db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,status,original_text,voucher_no,reversed_entry_id,tax_data) VALUES(?,?,?,?,?,?,?,?,?)",
-        (today,'Reversal: '+entry['description'],'reversal',entry['total_amount'],'posted',f"reverses entry #{eid}",next_voucher_no(db,'reversal',today),eid,json.dumps(tax_data or {}))).lastrowid
+        (today,'Reversal: '+entry['description'],'reversal',entry['total_amount'],'posted',f"reverses entry #{eid}",next_voucher_no(db,'reversal'),eid,json.dumps(tax_data or {}))).lastrowid
     if tax_data:
         if entry['entry_type'] == 'sale':
             note_type = 'credit_note'
@@ -3679,6 +3255,9 @@ def voucher_detail(eid):
         tax = json.loads(entry['tax_data'] or '{}') if 'tax_data' in entry.keys() else {}
     except Exception:
         tax = {}
+    if tax and not (entry['tax_uuid'] or entry['tax_doc_no']):
+        entry = ensure_tax_identity(db, eid, entry['tax_doc_type'] or 'invoice', entry['date'])
+        db.commit()
     lines=db.execute("SELECT * FROM journal_lines WHERE entry_id=? ORDER BY id", (eid,)).fetchall()
     moves=db.execute("SELECT * FROM stock_movements WHERE entry_id=? ORDER BY id", (eid,)).fetchall()
     challans=db.execute("SELECT * FROM cpr_challans WHERE entry_id=? ORDER BY id DESC", (eid,)).fetchall()
@@ -3919,6 +3498,9 @@ def check_balance():
 @app.route('/api/items')
 def items():
     db=get_db()
+    merge_duplicate_stock_items(db)
+    recalc_inventory_costs(db)
+    db.commit()
     rows=db.execute("SELECT * FROM items ORDER BY name").fetchall(); db.close()
     return jsonify([dict(r) for r in rows])
 
@@ -4123,7 +3705,7 @@ def production_orders():
             total_cost=round(total_cost,2)
             stock_id=get_or_create_account(db,'Stock / Inventory','Asset')
             eid=db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no) VALUES(?,?,?,?,?)",
-                (date,f"Production: {qty:g} {b['product_name']}",'production',total_cost,next_voucher_no(db,'production',date))).lastrowid
+                (date,f"Production: {qty:g} {b['product_name']}",'production',total_cost,next_voucher_no(db,'production'))).lastrowid
             db.execute("INSERT INTO journal_lines(entry_id,account_id,account_name,debit,credit,party_name) VALUES(?,?,?,?,?,?)",
                 (eid,stock_id,'Stock / Inventory',total_cost,0,'Production'))
             db.execute("INSERT INTO journal_lines(entry_id,account_id,account_name,debit,credit,party_name) VALUES(?,?,?,?,?,?)",
@@ -4132,8 +3714,6 @@ def production_orders():
                 db.execute("UPDATE items SET qty_on_hand=qty_on_hand-? WHERE id=?", (need,item['id']))
                 db.execute("INSERT INTO stock_movements(item_id,item_name,movement_type,qty,rate,party_name,entry_id,date) VALUES(?,?,?,?,?,?,?,?)",
                     (item['id'],item['name'],'out',need,rate,'Production',eid,date))
-            if any(str(nm or '').strip().lower()==str(b['product_name'] or '').strip().lower() for *_ ,nm in raw):
-                raise ValueError(f"BOM ghalat hai: '{b['product_name']}' khud apna raw material nahi ho sakta.")
             finished=upsert_stock_item(db,b['product_name'],b['output_unit'],total_cost/qty if qty else 0)
             db.execute("UPDATE items SET qty_on_hand=qty_on_hand+?, purchase_rate=? WHERE id=?",
                 (qty,total_cost/qty if qty else 0,finished['id']))
@@ -4191,11 +3771,6 @@ def payroll_summary():
     db=get_db()
     start=request.args.get('from') or datetime.date.today().replace(day=1).isoformat()
     end=request.args.get('to') or datetime.date.today().isoformat()
-    try:
-        s_d=datetime.date.fromisoformat(start); e_d=datetime.date.fromisoformat(end)
-        months_in_range=max(1,(e_d.year-s_d.year)*12+(e_d.month-s_d.month)+1)
-    except ValueError:
-        months_in_range=1
     employees=db.execute("SELECT * FROM employees ORDER BY name").fetchall()
     result=[]
     total_basic=0
@@ -4228,29 +3803,23 @@ def payroll_summary():
         """,(e['name'],start,end)).fetchall()
         basic=float(e['basic_salary'] or 0)
         paid=float(paid_row['paid'] or 0)
-        # Expected salary must scale with the requested range, otherwise a
-        # three month report compared three months of payments against one
-        # month of salary.
-        expected=round(basic*months_in_range,2)
-        balance=max(0,expected-paid)
-        total_basic+=expected
+        balance=max(0,basic-paid)
+        total_basic+=basic
         total_paid+=paid
         total_balance+=balance
         row=dict(e)
         row.update({'paid_this_month':round(paid,2),'balance_this_month':round(balance,2),'history':[dict(h) for h in history]})
         result.append(row)
     db.close()
-    return jsonify({'from':start,'to':end,'months_in_range':months_in_range,'employees':result,
-        'total_basic':round(total_basic,2),'total_paid':round(total_paid,2),'total_balance':round(total_balance,2)})
+    return jsonify({'from':start,'to':end,'employees':result,'total_basic':round(total_basic,2),'total_paid':round(total_paid,2),'total_balance':round(total_balance,2)})
 
 @app.route('/api/assets',methods=['GET','POST'])
 def fixed_assets():
     db=get_db()
     if request.method=='POST':
-        d=request.json; cost=float(d.get('cost',0))
-        today=(d.get('date') or d.get('purchase_date') or datetime.date.today().isoformat())
+        d=request.json; today=datetime.date.today().isoformat(); cost=float(d.get('cost',0))
         try:
-            today=validate_posting_date(db, today)
+            ensure_period_open(db, today)
             via=d.get('via','cash')
             cr_acc='Cash in Hand' if via=='cash' else d.get('bank_name','Bank - MCB')
             bal_row = db.execute("SELECT balance FROM accounts WHERE name=?", (cr_acc,)).fetchone()
@@ -4261,7 +3830,7 @@ def fixed_assets():
             db.close()
             return jsonify({'error':str(e)}),400
         eid=db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no) VALUES(?,?,?,?,?)",
-            (today,f"Asset Purchase: {d['name']}","asset",cost,next_voucher_no(db,'asset',today))).lastrowid
+            (today,f"Asset Purchase: {d['name']}","asset",cost,next_voucher_no(db,'asset'))).lastrowid
         fa_id=get_or_create_account(db,'Fixed Assets','Asset')
         cr_id=get_or_create_account(db,cr_acc)
         db.execute("INSERT INTO journal_lines(entry_id,account_id,account_name,debit,credit) VALUES(?,?,?,?,?)",(eid,fa_id,'Fixed Assets',cost,0))
@@ -4279,13 +3848,11 @@ def fixed_assets():
 @app.route('/api/expenses')
 def expenses():
     db=get_db()
-    rows=db.execute("""SELECT je.id AS entry_id,je.date,je.voucher_no,je.description,je.total_amount,
-        (SELECT jl1.account_name FROM journal_lines jl1 WHERE jl1.entry_id=je.id AND jl1.debit>0 ORDER BY jl1.debit DESC LIMIT 1) as account_name,
-        (SELECT jl3.party_name FROM journal_lines jl3 WHERE jl3.entry_id=je.id AND jl3.party_name!='' LIMIT 1) as party_name,
+    rows=db.execute("""SELECT je.date,je.description,je.total_amount,jl.account_name,jl.party_name,
         (SELECT jl2.account_name FROM journal_lines jl2 WHERE jl2.entry_id=je.id AND jl2.credit>0 LIMIT 1) as paid_from
-        FROM journal_entries je
-        WHERE je.status='posted' AND je.entry_type IN ('expense','salary')
-        ORDER BY je.date DESC, je.id DESC LIMIT 100""").fetchall()
+        FROM journal_entries je JOIN journal_lines jl ON jl.entry_id=je.id
+        WHERE je.status='posted' AND je.entry_type IN ('expense','salary') AND jl.debit>0
+        ORDER BY je.date DESC LIMIT 100""").fetchall()
     db.close(); return jsonify([dict(r) for r in rows])
 
 @app.route('/api/bank-cash')
@@ -4466,6 +4033,10 @@ def build_tax_report(db, frm, to):
             tax={}
         if not tax:
             continue
+        if not (r.get('tax_uuid') or r.get('tax_doc_no')):
+            ident = ensure_tax_identity(db, r['id'], r.get('tax_doc_type') or 'invoice', r.get('date'))
+            if ident:
+                r.update(dict(ident))
         entry_type = r['entry_type']
         sign = 1
         if entry_type == 'reversal':
@@ -4514,6 +4085,7 @@ def tax_report():
     frm=request.args.get('from',datetime.date.today().replace(day=1).isoformat())
     to=request.args.get('to',datetime.date.today().isoformat())
     report=build_tax_report(db, frm, to)
+    db.commit()
     db.close()
     return jsonify(report)
 
@@ -4574,12 +4146,10 @@ def tax_export_csv():
     frm=request.args.get('from',datetime.date.today().replace(day=1).isoformat())
     to=request.args.get('to',datetime.date.today().isoformat())
     report=build_tax_report(db, frm, to)
+    db.commit()
     db.close()
     def cell(value):
         text=str(value if value is not None else '')
-        # A description starting with = + - @ would execute as a formula in Excel.
-        if text[:1] in ('=', '+', '-', '@', '\t', '\r'):
-            text = "'" + text
         return '"' + text.replace('"','""') + '"'
     rows=[['Date','Voucher','Tax Doc Type','Tax Doc No','Tax UUID','Type','Description','Base','Sales Tax','FED','WHT','Gross','WHT Certificate','CPR No','WHT Payment Date','WHT Section','Reference','Sign']]
     for e in report['entries']:
@@ -4625,28 +4195,18 @@ def balance_sheet():
             continue
         name=r['name']
         typ=r['type']
-        is_party_ledger=name.endswith(' Ledger')
         if typ=='Asset':
             if bal>=0:
                 assets.append({'name':name,'amount':bal})
-            elif is_party_ledger:
-                # A customer ledger in credit is money held on their behalf.
-                liabilities.append({'name':'Customer Advance / Credit - '+name.replace(' Ledger',''),'amount':abs(bal)})
             else:
-                # Contra assets (Accumulated Depreciation, provisions) stay on the
-                # asset side as a negative, they are not liabilities.
-                assets.append({'name':name,'amount':bal})
+                liabilities.append({'name':'Customer Advance / Credit - '+name.replace(' Ledger',''),'amount':abs(bal)})
         elif typ=='Liability':
             if bal<=0:
                 liabilities.append({'name':name,'amount':abs(bal)})
-            elif is_party_ledger:
-                assets.append({'name':'Vendor Advance / Debit - '+name.replace(' Ledger',''),'amount':bal})
             else:
-                liabilities.append({'name':name,'amount':-bal})
+                assets.append({'name':'Vendor Advance / Debit - '+name.replace(' Ledger',''),'amount':bal})
         elif typ=='Equity':
-            # Equity is credit-positive. A debit balance (drawings, accumulated
-            # loss) must stay negative, otherwise the sheet cannot balance.
-            equity.append({'name':name,'amount':round(-bal,2)})
+            equity.append({'name':name,'amount':abs(bal)})
     if abs(net_profit)>0.01:
         equity.append({'name':'Current Profit / Loss','amount':round(net_profit,2)})
     total_assets=sum(r['amount'] for r in assets)
@@ -4661,6 +4221,8 @@ def balance_sheet():
 @app.route('/api/reports/profit-loss')
 def profit_loss():
     db=get_db()
+    recalc_inventory_costs(db)
+    db.commit()
     frm=request.args.get('from',datetime.date.today().replace(day=1).isoformat())
     to =request.args.get('to', datetime.date.today().isoformat())
     income =db.execute("SELECT a.name,COALESCE(SUM(jl.credit-jl.debit),0) as amount FROM accounts a JOIN journal_lines jl ON a.id=jl.account_id JOIN journal_entries je ON jl.entry_id=je.id WHERE je.status='posted' AND a.type='Income' AND je.date BETWEEN ? AND ? GROUP BY a.id HAVING amount<>0",(frm,to)).fetchall()
@@ -4674,23 +4236,19 @@ def profit_loss():
     te=sum(float(r['amount']) for r in expense)
     gp=ti-cogs
     profit_before_tax=gp-te
-    # Income tax that has actually been posted to the ledger in this period.
-    income_tax_expense=round(account_period_net(db,'Income Tax Expense',frm,to),2)
     income_tax_adjustment=profit_loss_income_tax_adjustment(db, frm, to, profit_before_tax, ti)
-    # net_profit must reconcile with the balance sheet, so it uses posted tax
-    # only. The computed provision stays available as an estimate.
-    net_profit=round(profit_before_tax-income_tax_expense,2)
     db.close()
     return jsonify({'from':frm,'to':to,'income':[dict(r) for r in income],'cogs':cogs,
         'purchases':purchases,'closing_stock':stk_val,'gross_profit':gp,'expense':[dict(r) for r in expense],
         'total_income':ti,'total_expense':te,'profit_before_tax':profit_before_tax,
-        'income_tax_expense':income_tax_expense,
-        'estimated_profit_after_tax':income_tax_adjustment['profit_after_tax'],
-        'income_tax_adjustment':income_tax_adjustment,'net_profit':net_profit})
+        'income_tax_adjustment':income_tax_adjustment,'net_profit':income_tax_adjustment['profit_after_tax']})
 
 @app.route('/api/reports/stock')
 def stock_report():
     db=get_db()
+    merge_duplicate_stock_items(db)
+    recalc_inventory_costs(db)
+    db.commit()
     rows=db.execute("SELECT *,qty_on_hand*purchase_rate as stock_value FROM items ORDER BY name").fetchall()
     db.close(); return jsonify([dict(r) for r in rows])
 
@@ -4709,46 +4267,31 @@ def aging():
     for p in parties:
         ptype=p['type']
         balance=float(p['balance'] or 0)
-        # Negative balance means the party is in advance, whatever their type is.
-        if balance<0:
+        is_advance = (ptype=='customer' and balance<0) or (ptype=='vendor' and balance<0)
+        if is_advance:
             result.append({**dict(p),'0_30':0,'31_60':0,'61_90':0,'90_plus':0,'total':abs(balance),'advance':True})
             continue
-        # 'both' parties used to match no source type at all, so their buckets
-        # always came back empty even though a balance was outstanding.
-        source_type='purchase' if ptype=='vendor' else 'sale'
-        ledger_account=f"{p['name']} Ledger"
         txns=db.execute("""
-            SELECT je.date, je.entry_type,
-                   COALESCE(SUM(CASE WHEN jl.account_name=? THEN jl.debit-jl.credit ELSE 0 END),0) AS ledger_net,
-                   je.total_amount
+            SELECT je.date,je.entry_type,je.total_amount
             FROM journal_entries je
             JOIN journal_lines jl ON jl.entry_id=je.id
-            WHERE je.status='posted' AND je.entry_type=?
-              AND (jl.party_name=? OR jl.account_name=?)
+            WHERE je.status='posted' AND jl.party_name=?
             GROUP BY je.id
-            ORDER BY je.date DESC, je.id DESC
-        """,(ledger_account, source_type, p['name'], ledger_account)).fetchall()
+            ORDER BY je.date
+        """,(p['name'],)).fetchall()
         buckets={'0_30':0,'31_60':0,'61_90':0,'90_plus':0}
         outstanding=abs(balance)
         for t in txns:
             if outstanding<=0:
                 break
-            # Age the amount actually charged to the party ledger. For a tax
-            # invoice that is the net receivable, not the gross invoice total.
-            ledger_amt=abs(float(t['ledger_net'] or 0)) or float(t['total_amount'] or 0)
-            amt=min(ledger_amt,outstanding)
-            if amt<=0:
+            is_source=(ptype=='customer' and t['entry_type']=='sale') or (ptype=='vendor' and t['entry_type']=='purchase')
+            if not is_source:
                 continue
-            try:
-                age=(today-datetime.date.fromisoformat(t['date'])).days
-            except (ValueError, TypeError):
-                age=0
+            amt=min(float(t['total_amount'] or 0),outstanding)
+            age=(today-datetime.date.fromisoformat(t['date'])).days
             key='0_30' if age<=30 else '31_60' if age<=60 else '61_90' if age<=90 else '90_plus'
-            buckets[key]+=round(amt,2)
+            buckets[key]+=amt
             outstanding-=amt
-        if outstanding>0.01:
-            # Balance that no open invoice explains (opening balances, adjustments).
-            buckets['90_plus']=round(buckets['90_plus']+outstanding,2)
         result.append({**dict(p),**buckets,'total':abs(balance),'advance':False})
     db.close(); return jsonify(result)
 
@@ -4805,27 +4348,17 @@ def post_depreciation():
     total=0
     lines=[]
     for a in assets:
-        rate=float(a['dep_rate'] or 0)
-        cost=float(a['cost'] or 0)
-        book=float(a['book_value'] or 0)
-        method=(a['dep_method'] or 'straight_line').strip().lower()
-        # dep_method was stored but never used: everything depreciated on the
-        # reducing balance. Straight line must charge on original cost.
-        if method in ('reducing_balance','declining_balance','wdv','diminishing'):
-            base=book
-        else:
-            base=cost
-        dep=round(base*rate/100/12,2)
+        dep=round(float(a['book_value'] or 0)*float(a['dep_rate'] or 0)/100/12,2)
         if dep<=0:
             continue
-        dep=min(dep,book)   # never depreciate below zero book value
+        dep=min(dep,float(a['book_value']))
         total+=dep
         lines.append((a['id'],dep))
     if total<=0:
         db.close()
         return jsonify({'error':'Depreciation ke liye koi active asset nahi mila'}),400
     eid=db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no) VALUES(?,?,?,?,?)",
-        (today,'Monthly Depreciation','expense',total,next_voucher_no(db,'expense',today))).lastrowid
+        (today,'Monthly Depreciation','expense',total,next_voucher_no(db,'expense'))).lastrowid
     dep_id=get_or_create_account(db,'Depreciation Expense','Expense')
     acc_dep_id=get_or_create_account(db,'Accumulated Depreciation','Asset')
     db.execute("INSERT INTO journal_lines(entry_id,account_id,account_name,debit,credit) VALUES(?,?,?,?,?)",(eid,dep_id,'Depreciation Expense',total,0))
@@ -4842,26 +4375,17 @@ def post_depreciation():
 @app.route('/api/system/health')
 def system_health():
     db=get_db()
+    recalc_inventory_costs(db)
+    recalc_party_balances(db)
+    db.commit()
     totals=db.execute("SELECT COALESCE(SUM(debit),0) dr, COALESCE(SUM(credit),0) cr FROM journal_lines jl JOIN journal_entries je ON je.id=jl.entry_id WHERE je.status='posted'").fetchone()
     stock_value=current_stock_book_value(db)
     stock_gl_val=stock_gl_balance(db)
     cash_accounts=[dict(r) for r in db.execute("SELECT name,balance FROM accounts WHERE type='Asset' AND (cash_bank=1 OR name='Cash in Hand' OR name LIKE 'Bank -%' OR lower(name) LIKE '%bank%') AND balance<0").fetchall()]
-    weak_users=seeded_default_users_present(db)
-    bs=db.execute("""
-        SELECT COALESCE(SUM(CASE WHEN a.type IN ('Asset','Expense') THEN jl.debit-jl.credit ELSE 0 END),0) dr_side,
-               COALESCE(SUM(CASE WHEN a.type IN ('Liability','Equity','Income') THEN jl.credit-jl.debit ELSE 0 END),0) cr_side
-        FROM journal_lines jl
-        JOIN journal_entries je ON je.id=jl.entry_id
-        JOIN accounts a ON a.id=jl.account_id
-        WHERE je.status='posted'""").fetchone()
     checks=[
         {'name':'Trial Balance','ok':abs(float(totals['dr'])-float(totals['cr']))<0.01,'detail':f"Dr {totals['dr']:.2f} / Cr {totals['cr']:.2f}"},
-        {'name':'Balance Sheet balances','ok':abs(float(bs['dr_side'])-float(bs['cr_side']))<0.01,
-         'detail':f"Assets+Expenses {float(bs['dr_side']):.2f} / Liab+Equity+Income {float(bs['cr_side']):.2f}"},
         {'name':'Stock GL matches inventory','ok':abs(stock_gl_val-stock_value)<0.01,'detail':f"GL {stock_gl_val:.2f} / Stock {stock_value:.2f}"},
         {'name':'No negative cash/bank','ok':len(cash_accounts)==0,'detail':cash_accounts},
-        {'name':'No default passwords','ok':len(weak_users)==0,
-         'detail':(f"Change the password for: {', '.join(weak_users)}" if weak_users else 'None')},
     ]
     db.close()
     return jsonify({'ok':all(c['ok'] for c in checks),'checks':checks})
@@ -4873,7 +4397,7 @@ def backup_db():
 
 @app.route('/api/system/backups')
 def list_backups():
-    backup_dir=backup_dir_for_tenant(effective_tenant_id())
+    backup_dir=backup_dir_for_tenant(request_tenant_id())
     os.makedirs(backup_dir,exist_ok=True)
     files=[]
     for name in sorted(os.listdir(backup_dir), reverse=True):
@@ -4885,7 +4409,7 @@ def list_backups():
 @app.route('/api/system/restore-backup',methods=['POST'])
 def restore_backup():
     name=(request.json or {}).get('name','')
-    tenant_id = effective_tenant_id()
+    tenant_id = request_tenant_id()
     backup_dir=backup_dir_for_tenant(tenant_id)
     src=os.path.join(backup_dir,os.path.basename(name))
     if not name or not os.path.exists(src):
@@ -4894,9 +4418,6 @@ def restore_backup():
     target = tenant_db_path(tenant_id) if tenant_id else DB
     shutil.copy2(target,safety)
     shutil.copy2(src,target)
-    # The restored file is a different database; make sure migrations and the
-    # balance catch-up run against it on the next request.
-    _MIGRATED_DB_PATHS.discard(target)
     return jsonify({'ok':True,'restored':src,'safety_backup':safety})
 
 @app.route('/api/system/recalculate-inventory',methods=['POST'])
@@ -4916,7 +4437,6 @@ def repair_all():
     recalc_inventory_costs(db)
     stock_reconciliation = reconcile_stock_gl(db)
     recalc_party_balances(db)
-    backfill_tax_identity(db)
     db.commit(); db.close()
     return jsonify({'ok':True,'safety_backup':safety,'stock_reconciliation':stock_reconciliation})
 
@@ -4927,11 +4447,7 @@ def opening_balances():
         payload=request.json or {}
         items=payload.get('balances',[])
         stock_items=payload.get('stock_items',[])
-        today=(payload.get('date') or datetime.date.today().isoformat())
-        try:
-            today=validate_posting_date(db, today)
-        except ValueError as e:
-            db.close(); return jsonify({'error':str(e)}),400
+        today=datetime.date.today().isoformat()
         if db.execute("SELECT id FROM journal_entries WHERE entry_type='opening' LIMIT 1").fetchone():
             db.close()
             return jsonify({'error':'Opening balances already posted. Pehle reverse/adjustment entry banayein; duplicate opening allowed nahi.'}),400
@@ -4942,7 +4458,7 @@ def opening_balances():
         dr_total=sum(float(i.get('amount',0)) for i in items if i.get('side')=='debit') + stock_total
         cr_total=sum(float(i.get('amount',0)) for i in items if i.get('side')=='credit')
         if dr_total>0 or cr_total>0:
-            eid=db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no) VALUES(?,?,?,?,?)",(today,'Opening Balances','opening',max(dr_total,cr_total),next_voucher_no(db,'opening',today))).lastrowid
+            eid=db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no) VALUES(?,?,?,?,?)",(today,'Opening Balances','opening',max(dr_total,cr_total),next_voucher_no(db,'opening'))).lastrowid
             for item in items:
                 aname=item.get('account',''); amount=float(item.get('amount',0)); side=item.get('side','debit')
                 if not aname or amount<=0: continue
@@ -5003,84 +4519,10 @@ def month_end_close():
     stk =[dict(s) for s in db.execute("SELECT name,qty_on_hand,purchase_rate FROM items").fetchall()]
     snap={'month':mo_str,'closed_at':today.isoformat(),'accounts':accs,'parties':pts,'stock':stk}
     db.execute("INSERT INTO journal_entries(date,description,entry_type,total_amount,original_text,voucher_no) VALUES(?,?,?,?,?,?)",
-        (today.isoformat(),f'Month-End Closing {mo_str}','closing',0,json.dumps(snap),next_voucher_no(db,'closing',today.isoformat())))
-    # Never move an existing lock backwards, that would re-open a closed period.
-    current_lock=locked_until(db)
-    if not current_lock or lock_date > current_lock:
-        db.execute("UPDATE company SET locked_until=? WHERE 1=1",(lock_date,))
-    else:
-        lock_date=current_lock
+        (today.isoformat(),f'Month-End Closing {mo_str}','closing',0,json.dumps(snap),next_voucher_no(db,'closing')))
+    db.execute("UPDATE company SET locked_until=? WHERE 1=1",(lock_date,))
     db.commit(); db.close()
     return jsonify({'ok':True,'snapshot':snap,'month':mo_str,'locked_until':lock_date})
-
-@app.route('/api/year-end/close',methods=['POST'])
-def year_end_close():
-    """Close the books: move every Income and Expense balance into Retained
-    Earnings so the new year starts from zero. Without this the balance sheet
-    reported lifetime profit as 'current' profit forever."""
-    db=get_db()
-    try:
-        d=request.json or {}
-        as_of=(d.get('as_of') or '').strip() or datetime.date.today().isoformat()
-        try:
-            as_of_date=datetime.date.fromisoformat(as_of)
-        except ValueError:
-            raise ValueError('as_of date ghalat hai. Format YYYY-MM-DD hona chahiye.')
-        if as_of_date > datetime.date.today():
-            raise ValueError('Future date par year-end close nahi ho sakta.')
-        ensure_period_open(db, as_of)
-        if db.execute("""SELECT id FROM journal_entries
-                         WHERE entry_type='year_closing' AND status='posted' AND date=? LIMIT 1""",(as_of,)).fetchone():
-            raise ValueError(f'{as_of} ki year-end closing pehle ho chuki hai.')
-
-        rows=db.execute("""
-            SELECT a.id, a.name, a.type, COALESCE(SUM(jl.debit-jl.credit),0) AS net
-            FROM accounts a
-            JOIN journal_lines jl ON jl.account_id=a.id
-            JOIN journal_entries je ON je.id=jl.entry_id
-            WHERE je.status='posted' AND je.date<=? AND a.type IN ('Income','Expense')
-            GROUP BY a.id
-            HAVING ABS(net) > 0.005
-        """,(as_of,)).fetchall()
-        if not rows:
-            raise ValueError('Close karne ke liye koi income/expense balance nahi mila.')
-
-        # Income sits credit-side (net<0), expense debit-side (net>0).
-        net_total=round(sum(float(r['net'] or 0) for r in rows),2)   # >0 means loss
-        profit=round(-net_total,2)
-        year_label=as_of_date.year
-        eid=db.execute("""INSERT INTO journal_entries(date,description,entry_type,total_amount,voucher_no,original_text)
-                          VALUES(?,?,?,?,?,?)""",
-            (as_of,f'Year-End Closing {year_label}','year_closing',abs(profit),
-             next_voucher_no(db,'closing',as_of),
-             json.dumps({'as_of':as_of,'profit':profit,'accounts':[dict(r) for r in rows]}))).lastrowid
-
-        for r in rows:
-            net=round(float(r['net'] or 0),2)
-            # Post the exact opposite so the account ends at zero.
-            dr=abs(net) if net<0 else 0
-            cr=net if net>0 else 0
-            db.execute("""INSERT INTO journal_lines(entry_id,account_id,account_name,debit,credit,party_name)
-                          VALUES(?,?,?,?,?,?)""",(eid,r['id'],r['name'],dr,cr,''))
-            db.execute("UPDATE accounts SET balance=balance+?-? WHERE id=?",(dr,cr,r['id']))
-
-        re_id=get_or_create_account(db,'Retained Earnings','Equity')
-        re_dr=abs(profit) if profit<0 else 0     # loss reduces retained earnings
-        re_cr=profit if profit>0 else 0
-        db.execute("""INSERT INTO journal_lines(entry_id,account_id,account_name,debit,credit,party_name)
-                      VALUES(?,?,?,?,?,?)""",(eid,re_id,'Retained Earnings',re_dr,re_cr,''))
-        db.execute("UPDATE accounts SET balance=balance+?-? WHERE id=?",(re_dr,re_cr,re_id))
-
-        db.execute("UPDATE company SET locked_until=? WHERE 1=1",(as_of,))
-        db.commit()
-        return jsonify({'ok':True,'entry_id':eid,'as_of':as_of,'profit_transferred':profit,
-                        'accounts_closed':len(rows),'locked_until':as_of})
-    except ValueError as e:
-        db.rollback(); return jsonify({'error':str(e)}),400
-    except Exception as e:
-        db.rollback(); return jsonify({'error':str(e)}),500
-    finally:
-        db.close()
 
 @app.route('/api/month-end/snapshot')
 def get_snapshot():
@@ -5143,11 +4585,6 @@ def reset_all():
         db.execute("PRAGMA foreign_keys = OFF")
         # Delete child tables first
         db.execute("DELETE FROM ai_conversations")
-        db.execute("DELETE FROM cpr_challans")
-        db.execute("DELETE FROM production_orders")
-        db.execute("DELETE FROM bom_lines")
-        db.execute("DELETE FROM bom")
-        db.execute("DELETE FROM recipes")
         db.execute("DELETE FROM stock_movements")
         db.execute("DELETE FROM journal_lines")
         db.execute("DELETE FROM journal_entries")

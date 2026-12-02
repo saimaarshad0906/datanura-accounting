@@ -1176,24 +1176,6 @@ tr:hover td{background:var(--hover);}
           </div>
         </div>
         <div class="dc" style="margin-bottom:14px;">
-          <h3 style="color:var(--cyan);margin-bottom:14px;">Change Password</h3>
-          <div class="sr">
-            <div><div class="sl2">Current password</div></div>
-            <input type="password" id="pw-current" autocomplete="current-password" style="width:220px;background:var(--panel);border:1px solid var(--b);border-radius:8px;padding:6px 10px;color:var(--hi);font-size:12px;"/>
-          </div>
-          <div class="sr">
-            <div><div class="sl2">New password</div><div class="ss2">Minimum 8 characters</div></div>
-            <input type="password" id="pw-new" autocomplete="new-password" style="width:220px;background:var(--panel);border:1px solid var(--b);border-radius:8px;padding:6px 10px;color:var(--hi);font-size:12px;"/>
-          </div>
-          <div class="sr">
-            <div><div class="sl2">Confirm new password</div></div>
-            <input type="password" id="pw-confirm" autocomplete="new-password" style="width:220px;background:var(--panel);border:1px solid var(--b);border-radius:8px;padding:6px 10px;color:var(--hi);font-size:12px;"/>
-          </div>
-          <div style="margin-top:12px;">
-            <button class="btn solid" onclick="changePassword()">Update Password</button>
-          </div>
-        </div>
-        <div class="dc" style="margin-bottom:14px;">
           <h3 style="color:var(--cyan);margin-bottom:14px;">Business Info</h3>
           <div class="sr"><div class="sl2">Company</div>
             <input type="text" id="set-co" style="width:200px;background:var(--panel);border:1px solid var(--b);border-radius:8px;padding:6px 10px;color:var(--hi);font-size:12px;"/></div>
@@ -1387,7 +1369,6 @@ let _lastStockLedgerPrint = null;
 let entryMode = 'quick';
 let guidedRefs = {loaded:false, parties:[], items:[], banks:[], employees:[], expenses:[]};
 let currentUser = JSON.parse(localStorage.getItem('datanura_user')||'null');
-let sessionExpired = false;
 const nativeFetch = window.fetch.bind(window);
 window.fetch = (url, opts={}) => {
   opts.headers = Object.assign({}, opts.headers||{}, currentUser ? {
@@ -1401,15 +1382,12 @@ window.fetch = (url, opts={}) => {
 
 async function refreshCompany(){
   const r=await fetch(API+'/company',{signal:AbortSignal.timeout(5000)});
-  if(r.status===401){ sessionExpired=true; return false; }
   const co=await r.json();
   if(co&&co.name){
     S.company=co.name; S.ntn=co.ntn||'';
     S.businessTypes=co.business_types||[];
     S.aiModel=co.ai_model||'mistral';
-    // The server never returns the saved key any more; it uses it directly.
-    S.apiKey='';
-    S.apiKeySet=!!co.api_key_set;
+    S.apiKey=co.api_key||'';
     S.language=co.language&&co.language!=='all'?co.language:'en';
     return true;
   }
@@ -1445,13 +1423,8 @@ async function loginApp(){
   await refreshCompany();
   document.getElementById('login').style.display='none';
   launchApp();
-  if(d.must_change_password){
-    toast(tx('Aap default password use kar rahe hain. Settings se abhi change karein.',
-             'You are using a default password. Change it now from Settings.'),'warn');
-  }
 }
-async function logoutApp(){
-  try{ await fetch(API+'/auth/logout',{method:'POST'}); }catch(e){}
+function logoutApp(){
   localStorage.removeItem('datanura_user');
   currentUser=null;
   S = {company:'',ntn:'',businessTypes:[],aiModel:'mistral',apiKey:'',language:'en'};
@@ -1511,14 +1484,7 @@ function isPureServicesBusiness(){
 function setText(sel, text){ const el=document.querySelector(sel); if(el) el.textContent=text; }
 function setHtml(sel, html){ const el=document.querySelector(sel); if(el) el.innerHTML=html; }
 function setPlaceholder(sel, text){ const el=document.querySelector(sel); if(el) el.placeholder=text; }
-function localDate(d){ d=d||new Date(); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10); }
 function esc(s){ return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
-// Safe JS string literal for use inside an HTML attribute, e.g.
-//   onclick="doThing(${jsArg(row.name)})"
-// JSON.stringify produces the quotes and escaping; esc() then makes it safe
-// for the surrounding attribute. Hand-rolled quote replacement was not enough:
-// a name containing " or < could break out of the attribute entirely.
-function jsArg(s){ return esc(JSON.stringify(String(s??''))); }
 
 function initialChatMessage(){
   return `<div class="msg ai">
@@ -1977,26 +1943,7 @@ async function startApp(){
   if(!S.businessTypes.length){toast(tx('Ek business type zaroor select karo!','Select one business type!'),'err');return;}
   const email = document.getElementById('signup-email').value.trim();
   const password = document.getElementById('signup-pass').value;
-  // Already signed in but the company record is missing (e.g. after a reset):
-  // save the company directly instead of trying to register the tenant again.
-  if(currentUser && currentUser.role==='admin'){
-    S.company  = name;
-    S.ntn      = document.getElementById('co-ntn').value.trim();
-    S.language = document.getElementById('lang').value;
-    S.apiKey   = document.getElementById('api-key').value.trim();
-    try{
-      const r=await fetch(API+'/company',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({name:S.company,ntn:S.ntn,business_types:S.businessTypes,
-          ai_model:S.aiModel,api_key:S.apiKey,language:S.language})});
-      const d=await r.json();
-      if(d.error){toast(d.error,'err');return;}
-      await refreshCompany();
-      launchApp();
-    }catch(e){toast('Error: '+e.message,'err');}
-    return;
-  }
   if(!email || !password){toast(tx('Email aur password zaroor daalo!','Email and password are required!'),'err');return;}
-  if(password.length<8){toast(tx('Password kam az kam 8 characters ka hona chahiye!','Password must be at least 8 characters!'),'err');return;}
   S.company  = name;
   S.ntn      = document.getElementById('co-ntn').value.trim();
   S.language = document.getElementById('lang').value;
@@ -2029,8 +1976,7 @@ function launchApp(){
   document.getElementById('set-ntn').value=S.ntn;
   document.getElementById('set-model').value=S.aiModel;
   document.getElementById('set-lang').value=isEnglish()?'en':'ur';
-  const setKey=document.getElementById('set-key');
-  if(setKey){ setKey.value=''; setKey.placeholder = S.apiKeySet ? tx('Key saved — naya key dalein badalne ke liye','Key saved — enter a new key to replace it') : 'API Key daalo'; }
+  if(S.apiKey) document.getElementById('set-key').value=S.apiKey;
   updateModel(S.aiModel);
   syncSetBTButtons();
   const h=new Date().getHours();
@@ -2160,7 +2106,7 @@ async function loadDashboard(){
         const color=r.entry_type==='sale'?'cr':'dr';
         return `<div class="ai-item">
           <div class="ai-ico ${cls}">${ico}</div>
-          <div class="ai-txt"><strong style="font-size:11px;">${esc(r.description)}</strong><small>${r.date}</small></div>
+          <div class="ai-txt"><strong style="font-size:11px;">${r.description}</strong><small>${r.date}</small></div>
           <div class="ai-amt ${color}">${sign}₨${fmt(r.total_amount)}</div>
         </div>`;
       }).join('');
@@ -2171,7 +2117,7 @@ async function loadDashboard(){
       stk.innerHTML=d.low_stock.map(r=>`
         <div class="ai-item">
           <div class="ai-ico pu">⚠️</div>
-          <div class="ai-txt"><strong style="font-size:11px;">${esc(r.name)}</strong><small>${r.qty_on_hand} ${esc(r.unit)} remaining</small></div>
+          <div class="ai-txt"><strong style="font-size:11px;">${r.name}</strong><small>${r.qty_on_hand} ${r.unit} remaining</small></div>
           <div class="ai-amt dr">Low</div>
         </div>`).join('');
     } else stk.innerHTML=`<div style="text-align:center;padding:20px;color:var(--ok);font-size:13px;">${tx('Sab stock OK','All stock is OK')}</div>`;
@@ -2189,9 +2135,9 @@ async function loadLedger(){
     if(!data.length){tbody.innerHTML=emptyRow(6,tx('Koi entry nahi','No entries'));return;}
     tbody.innerHTML=data.map(r=>`<tr>
       <td>${r.date||''}</td>
-      <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(r.description||'')}">${esc(r.description||'')}</td>
-      <td>${esc(r.account_name||'')}</td>
-      <td style="color:var(--md);font-size:11px;">${esc(r.party_name||'—')}</td>
+      <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${r.description||''}">${r.description||''}</td>
+      <td>${r.account_name||''}</td>
+      <td style="color:var(--md);font-size:11px;">${r.party_name||'—'}</td>
       <td>${r.debit>0?'<b style="color:var(--err);">₨'+fmt(r.debit)+'</b>':'—'}</td>
       <td>${r.credit>0?'<b style="color:var(--ok);">₨'+fmt(r.credit)+'</b>':'—'}</td>
     </tr>`).join('');
@@ -2209,9 +2155,9 @@ async function loadJournal(){
     if(!data.length){tbody.innerHTML=emptyRow(6,'Koi entry nahi');return;}
     tbody.innerHTML=data.map(r=>`<tr>
       <td>${r.date||''}</td>
-      <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.description||'')}</td>
-      <td>${esc(r.account_name||'')}</td>
-      <td style="color:var(--md);font-size:11px;">${esc(r.party_name||'—')}</td>
+      <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.description||''}</td>
+      <td>${r.account_name||''}</td>
+      <td style="color:var(--md);font-size:11px;">${r.party_name||'—'}</td>
       <td>${r.debit>0?'<b style="color:var(--err);">₨'+fmt(r.debit)+'</b>':'—'}</td>
       <td>${r.credit>0?'<b style="color:var(--ok);">₨'+fmt(r.credit)+'</b>':'—'}</td>
     </tr>`).join('');
@@ -2228,8 +2174,8 @@ async function loadCOA(){
     const data=await r.json();
     tbody.innerHTML=data.map(a=>`<tr>
       <td><b>${a.code||'—'}</b></td>
-      <td style="cursor:pointer;color:var(--a1);" onclick="loadAccountLedger(${jsArg(a.name)})">${esc(a.name)}</td>
-      <td><span class="badge ${a.type==='Asset'?'ok':a.type==='Liability'?'over':a.type==='Income'?'post':'pend'}">${esc(a.type)}</span></td>
+      <td style="cursor:pointer;color:var(--a1);" onclick="loadAccountLedger('${a.name}')">${a.name}</td>
+      <td><span class="badge ${a.type==='Asset'?'ok':a.type==='Liability'?'over':a.type==='Income'?'post':'pend'}">${a.type}</span></td>
       <td style="color:${a.balance>=0?'var(--ok)':'var(--err)'};">₨${fmt(Math.abs(a.balance))}</td>
     </tr>`).join('') || emptyRow(4,tx('Koi account nahi','No accounts'));
   }catch(e){tbody.innerHTML=emptyRow(4,'Error');}
@@ -2254,14 +2200,14 @@ async function loadInventory(){
       const badge=it.qty_on_hand<=0?'<span class="badge over">Out</span>':
                   it.qty_on_hand<=it.min_qty?'<span class="badge pend">Low</span>':
                   '<span class="badge ok">OK</span>';
-      return `<tr style="cursor:pointer;" onclick="loadStockDetail(${it.id},${jsArg(it.name)})">
-        <td><b>${esc(it.name)}</b></td>
+      return `<tr style="cursor:pointer;" onclick="loadStockDetail(${it.id},'${it.name.replace(/'/g,"\\'")}')">
+        <td><b>${it.name}</b></td>
         <td style="font-weight:600;color:var(--cyan);">${it.qty_on_hand}</td>
-        <td>${esc(it.unit)}</td>
+        <td>${it.unit}</td>
         <td>₨${fmt(it.purchase_rate)}</td>
         <td style="color:var(--ok);">₨${fmt(val)}</td>
         <td>${badge}</td>
-        <td><button class="btn sm" onclick="event.stopPropagation();loadStockDetail(${it.id},${jsArg(it.name)})">History →</button></td>
+        <td><button class="btn sm" onclick="event.stopPropagation();loadStockDetail(${it.id},'${it.name.replace(/'/g,"\\'")}')">History →</button></td>
       </tr>`;
     }).join('');
   }catch(e){tbody.innerHTML=emptyRow(7,'Error: '+e.message);}
@@ -2282,7 +2228,7 @@ async function loadStockDetail(iid, name){
     tbody.innerHTML=rows.map(r=>`<tr>
       <td>${r.date}</td>
       <td><span class="badge ${r.movement_type==='in'?'ok':'pend'}">${r.movement_type==='in'?'Purchase IN':'Sale OUT'}</span></td>
-      <td style="font-size:11px;color:var(--md);">${esc(r.party_name||'—')}</td>
+      <td style="font-size:11px;color:var(--md);">${r.party_name||'—'}</td>
       <td style="color:var(--ok);">${r.movement_type==='in'?'+'+r.qty:'—'}</td>
       <td style="color:var(--err);">${r.movement_type==='out'?'-'+r.qty:'—'}</td>
       <td style="font-weight:600;color:var(--cyan);">${r.balance_qty}</td>
@@ -2294,9 +2240,9 @@ async function loadStockDetail(iid, name){
 function printStockLedger(){
   if(!_lastStockLedgerPrint){toast(tx('Pehle stock ledger open karein','Open a stock ledger first'),'warn');return;}
   const rows=_lastStockLedgerPrint.rows||[];
-  const body=`<h2>${esc(_lastStockLedgerPrint.name)} — ${tx('Stock Ledger','Stock Ledger')}</h2>
+  const body=`<h2>${_lastStockLedgerPrint.name} — ${tx('Stock Ledger','Stock Ledger')}</h2>
     <table><thead><tr><th>Date</th><th>Type</th><th>Party</th><th>In</th><th>Out</th><th>Balance</th><th>Rate</th></tr></thead>
-    <tbody>${rows.map(r=>`<tr><td>${r.date}</td><td>${r.movement_type==='in'?'IN':'OUT'}</td><td>${esc(r.party_name||'—')}</td><td>${r.movement_type==='in'?r.qty:'—'}</td><td>${r.movement_type==='out'?r.qty:'—'}</td><td>${r.balance_qty}</td><td>Rs ${fmt(r.rate)}</td></tr>`).join('')}</tbody></table>`;
+    <tbody>${rows.map(r=>`<tr><td>${r.date}</td><td>${r.movement_type==='in'?'IN':'OUT'}</td><td>${r.party_name||'—'}</td><td>${r.movement_type==='in'?r.qty:'—'}</td><td>${r.movement_type==='out'?r.qty:'—'}</td><td>${r.balance_qty}</td><td>Rs ${fmt(r.rate)}</td></tr>`).join('')}</tbody></table>`;
   openPrintWindow(_lastStockLedgerPrint.name+' Stock Ledger', body);
 }
 
@@ -2325,13 +2271,13 @@ async function loadParties(){
         statusText = isVendor?'Advance diya hua':'Advance received — Customer credit';
         statusColor='var(--warn)';
       }
-      const safeN = jsArg(p.name);
-      return `<tr style="cursor:pointer;" onclick="loadPartyLedger(${p.id},${safeN},${p.balance},${jsArg(p.type)})">
-        <td><b>${esc(p.name)}</b></td>
-        <td><span class="badge ${isVendor?'over':'ok'}">${esc(p.type)}</span></td>
+      const safeN = p.name.replace(/'/g,"\\'").replace(/"/g,'&quot;');
+      return `<tr style="cursor:pointer;" onclick="loadPartyLedger(${p.id},'${safeN}',${p.balance},'${p.type}')">
+        <td><b>${p.name}</b></td>
+        <td><span class="badge ${isVendor?'over':'ok'}">${p.type}</span></td>
         <td style="color:${p.balance!==0?'var(--warn)':'var(--ok)'};font-weight:600;">₨${fmt(bal)}</td>
         <td style="color:${statusColor};font-size:11px;">${statusText}</td>
-        <td><button class="btn sm" onclick="event.stopPropagation();loadPartyLedger(${p.id},${safeN},${p.balance},${jsArg(p.type)})">Ledger →</button></td>
+        <td><button class="btn sm" onclick="event.stopPropagation();loadPartyLedger(${p.id},'${safeN}',${p.balance},'${p.type}')">Ledger →</button></td>
       </tr>`;
     }).join('');
   }catch(e){tbody.innerHTML=emptyRow(5,'Error: '+e.message);}
@@ -2377,7 +2323,7 @@ async function loadPartyLedger(pid, name, balance, ptype){
       const balColor=r._bal>0?'var(--warn)':r._bal<0?'var(--ok)':'var(--md)';
       return `<tr>
         <td>${r.date}</td>
-        <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.description)}</td>
+        <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.description}</td>
         <td style="font-size:10px;color:var(--lo);">${r.entry_type}</td>
         <td>${r._dr>0?'<span style="color:var(--err);">₨'+fmt(r._dr)+'</span>':'—'}</td>
         <td>${r._cr>0?'<span style="color:var(--ok);">₨'+fmt(r._cr)+'</span>':'—'}</td>
@@ -2400,7 +2346,7 @@ function printPartyLedger(){
     if(!t || !Object.keys(t).length) return '—';
     return esc(r.tax_doc_no||r.voucher_no||'Tax Voucher');
   };
-  const body=`<h2>${esc(p.name)} — ${tx('Party Ledger','Party Ledger')}</h2>
+  const body=`<h2>${p.name} — ${tx('Party Ledger','Party Ledger')}</h2>
     <div style="margin-bottom:10px;">${tx('Balance','Balance')}: <b>Rs ${fmt(Math.abs(p.balance))}</b> · ${p.statusTxt}</div>
     <table><thead><tr><th>Date</th><th>Voucher</th><th>Description</th><th>Type</th><th>Debit</th><th>Credit</th><th>Tax Base</th><th>Sales Tax</th><th>WHT</th><th>Gross Invoice</th><th>Balance</th></tr></thead>
     <tbody>${p.rows.map(r=>`<tr><td>${esc(r.date||'')}</td><td>${esc(r.voucher_no||'—')}<br><span style="font-size:10px;color:#64748b;">${taxDoc(r)}</span></td><td>${esc(r.description||'')}</td><td>${esc(r.entry_type||'')}</td><td>${r._dr?'Rs '+fmt(r._dr):'—'}</td><td>${r._cr?'Rs '+fmt(r._cr):'—'}</td><td>${taxCell(r,'base_amount')}</td><td>${taxCell(r,'sales_tax')}</td><td>${taxCell(r,'wht_amount')}</td><td>${taxCell(r,'gross_invoice')}</td><td>Rs ${fmt(Math.abs(r._bal))}</td></tr>`).join('')}</tbody></table>`;
@@ -2445,7 +2391,7 @@ async function loadPayroll(){
     if(!rows.length){tbody.innerHTML=emptyRow(5,'Koi employee nahi — salary entry se auto-add hoga');return;}
     tbody.innerHTML=rows.map(e=>{
       const history=(e.history||[]).map(h=>`${h.date}: ₨${fmt(h.total_amount)} ${h.paid_from?'('+h.paid_from+')':''}`).join('<br>');
-      return `<tr><td><b>${esc(e.name)}</b></td><td>${esc(e.designation||'—')}</td>
+      return `<tr><td><b>${e.name}</b></td><td>${e.designation||'—'}</td>
         <td>₨${fmt(e.basic_salary||0)}</td><td style="color:var(--ok);">₨${fmt(e.paid_this_month||0)}</td>
         <td><b style="color:${(e.balance_this_month||0)>0?'var(--warn)':'var(--ok)'}">₨${fmt(e.balance_this_month||0)}</b>
           <div style="font-size:10px;color:var(--lo);line-height:1.4;margin-top:4px;">${history||'No payment this month'}</div></td></tr>`;
@@ -2462,12 +2408,12 @@ function updateBankSelectOptions(data){
   const selectedPOS=document.getElementById('pos-via')?.value;
   const assetSel=document.getElementById('am-via');
   if(assetSel){
-    assetSel.innerHTML=`<option value="Cash in Hand">Cash in Hand</option>${banks.map(a=>`<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('')}`;
+    assetSel.innerHTML=`<option value="Cash in Hand">Cash in Hand</option>${banks.map(a=>`<option value="${a.name}">${a.name}</option>`).join('')}`;
     if(selectedAsset && [...assetSel.options].some(o=>o.value===selectedAsset)) assetSel.value=selectedAsset;
   }
   const posSel=document.getElementById('pos-via');
   if(posSel){
-    posSel.innerHTML=`<option value="cash">Cash</option><option value="credit">Credit</option>${banks.map(a=>`<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('')}`;
+    posSel.innerHTML=`<option value="cash">Cash</option><option value="credit">Credit</option>${banks.map(a=>`<option value="${a.name}">${a.name}</option>`).join('')}`;
     if(selectedPOS && [...posSel.options].some(o=>o.value===selectedPOS)) posSel.value=selectedPOS;
   }
 }
@@ -2494,8 +2440,8 @@ async function loadBank(){
       cardsDiv.innerHTML=data.map((acc,i)=>{
         const col=colors[i%colors.length];
         const cvar=colorVars[i%colorVars.length];
-        return `<div class="kc ${col}" style="cursor:pointer;" onclick="loadAccountLedger(${jsArg(acc.name)})">
-          <div class="kl">${esc(acc.name)}</div>
+        return `<div class="kc ${col}" style="cursor:pointer;" onclick="loadAccountLedger('${acc.name}')">
+          <div class="kl">${acc.name}</div>
           <div class="kv" style="font-size:18px;">₨${fmt(acc.balance)}</div>
           <div style="font-size:10px;color:${cvar};margin-top:4px;">Click for detail</div>
         </div>`;
@@ -2524,8 +2470,8 @@ async function loadAccountLedger(accName){
     if(!rows.length){tbody.innerHTML=emptyRow(7,'Koi transaction nahi');return;}
     tbody.innerHTML=rows.slice().reverse().map(r=>`<tr>
       <td>${r.date}</td>
-      <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.description)}</td>
-      <td style="font-size:11px;color:var(--md);">${esc(r.party_name||'—')}</td>
+      <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.description}</td>
+      <td style="font-size:11px;color:var(--md);">${r.party_name||'—'}</td>
       <td style="font-size:10px;color:var(--lo);">${r.entry_type}</td>
       <td style="color:var(--ok);">${r.debit>0?'₨'+fmt(r.debit):'—'}</td>
       <td style="color:var(--err);">${r.credit>0?'₨'+fmt(r.credit):'—'}</td>
@@ -2600,9 +2546,9 @@ async function loadExpenses(){
     if(!data.length){tbody.innerHTML=emptyRow(6,'Koi expense nahi — AI Chat se expense/salary entry karein');return;}
     tbody.innerHTML=data.map(r=>`<tr>
       <td>${r.date||''}</td>
-      <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.description||'')}</td>
-      <td>${esc(r.account_name||'')}</td>
-      <td style="color:var(--md);font-size:11px;">${esc(r.party_name||'—')}</td>
+      <td style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.description||''}</td>
+      <td>${r.account_name||''}</td>
+      <td style="color:var(--md);font-size:11px;">${r.party_name||'—'}</td>
       <td style="color:var(--lo);font-size:11px;">${r.paid_from||'—'}</td>
       <td style="color:var(--err);font-weight:600;">₨${fmt(r.total_amount)}</td>
     </tr>`).join('');
@@ -2620,8 +2566,8 @@ async function loadAssets(){
     const data=await r.json();
     if(!data.length){tbody.innerHTML=emptyRow(6,'Koi asset nahi — "+ Add Asset" se add karein');return;}
     tbody.innerHTML=data.map(a=>`<tr>
-      <td><b>${esc(a.name)}</b></td>
-      <td>${esc(a.category||'Equipment')}</td>
+      <td><b>${a.name}</b></td>
+      <td>${a.category||'Equipment'}</td>
       <td>${a.purchase_date||''}</td>
       <td>₨${fmt(a.cost)}</td>
       <td>${a.dep_rate||10}%</td>
@@ -2673,13 +2619,13 @@ async function loadBOM(){
   try{
     const data=await (await fetch(API+'/bom')).json();
     body.innerHTML=data.length?data.map(b=>`<tr>
-      <td><b>${esc(b.product_name)}</b></td>
-      <td>${(b.lines||[]).map(l=>`${esc(l.item_name)} ${l.qty} ${esc(l.unit||'')}`).join(', ')}</td>
+      <td><b>${b.product_name}</b></td>
+      <td>${(b.lines||[]).map(l=>`${l.item_name} ${l.qty} ${l.unit||''}`).join(', ')}</td>
       <td>₨${fmt(b.unit_cost)}</td>
       <td>₨${fmt(b.sale_rate)}</td>
     </tr>`).join(''):emptyRow(4,'BOM entries add karein');
     const sel=document.getElementById('prod-bom');
-    if(sel) sel.innerHTML=data.map(b=>`<option value="${b.id}">${esc(b.product_name)} — Cost ₨${fmt(b.unit_cost)}</option>`).join('');
+    if(sel) sel.innerHTML=data.map(b=>`<option value="${b.id}">${b.product_name} — Cost ₨${fmt(b.unit_cost)}</option>`).join('');
   }catch(e){body.innerHTML=emptyRow(4,'Error: '+e.message);}
 }
 async function saveBOM(){
@@ -2704,15 +2650,15 @@ async function saveBOM(){
 
 async function loadProduction(){
   const date=document.getElementById('prod-date');
-  if(date&&!date.value) date.value=localDate();
+  if(date&&!date.value) date.value=new Date().toISOString().slice(0,10);
   await loadBOM();
   const body=document.getElementById('prod-body');
   if(!body) return;
   try{
     const data=await (await fetch(API+'/production-orders')).json();
     body.innerHTML=data.length?data.map(o=>`<tr>
-      <td>${esc(o.voucher_no||'—')}</td><td>${o.date}</td><td>${esc(o.product_name)}</td>
-      <td>${o.qty}</td><td>₨${fmt(o.total_cost)}</td><td><span class="badge ok">${esc(o.status)}</span></td>
+      <td>${o.voucher_no||'—'}</td><td>${o.date}</td><td>${o.product_name}</td>
+      <td>${o.qty}</td><td>₨${fmt(o.total_cost)}</td><td><span class="badge ok">${o.status}</span></td>
     </tr>`).join(''):emptyRow(6,'Production orders yahan honge');
   }catch(e){body.innerHTML=emptyRow(6,'Error: '+e.message);}
 }
@@ -2720,7 +2666,7 @@ async function postProduction(){
   if(!requireWriteRole()) return;
   const bom_id=document.getElementById('prod-bom').value;
   const qty=parseFloat(document.getElementById('prod-qty').value)||0;
-  const date=document.getElementById('prod-date').value||localDate();
+  const date=document.getElementById('prod-date').value||new Date().toISOString().slice(0,10);
   if(!bom_id||qty<=0){toast('BOM aur qty select karein','warn');return;}
   const r=await fetch(API+'/production-orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bom_id,qty,date})});
   const d=await r.json();
@@ -2744,7 +2690,7 @@ async function loadPOS(force=false){
   const banks=await loadBankOptions();
   fillPOSPurchasePaymentOptions(banks);
   await loadGuidedRefs(true);
-  const today=localDate();
+  const today=new Date().toISOString().slice(0,10);
   ['pos-date','pos-pur-date'].forEach(id=>{ const el=document.getElementById(id); if(el&&!el.value) el.value=today; });
   if(!document.querySelector('#pos-stockin-rows [data-pos-stock-row]')) addPOSStockInRow();
   const body=document.getElementById('pos-items');
@@ -2778,11 +2724,11 @@ function renderPOSItems(){
   const rows=filteredPOSItems();
   body.innerHTML=rows.length?rows.slice(0,80).map(i=>`<tr>
     <td><b>${esc(i.name)}</b></td><td>${fmt(i.qty_on_hand)}</td><td>₨${fmt(posRate(i))}</td>
-    <td><button class="btn sm" onclick="addPOSItem(${jsArg(i.name)},${parseFloat(i.qty_on_hand||0)},${posRate(i)})">Add</button></td>
+    <td><button class="btn sm" onclick="addPOSItem('${String(i.name).replace(/'/g,"\\'")}',${parseFloat(i.qty_on_hand||0)},${posRate(i)})">Add</button></td>
   </tr>`).join(''):emptyRow(4,tx('Sellable stock nahi','No sellable stock'));
   if(quick){
     quick.innerHTML=(posItemsCache||[]).filter(i=>parseFloat(i.qty_on_hand||0)>0).slice(0,14).map(i=>
-      `<button class="pos-chip" onclick="addPOSItem(${jsArg(i.name)},${parseFloat(i.qty_on_hand||0)},${posRate(i)})">${esc(i.name)}</button>`
+      `<button class="pos-chip" onclick="addPOSItem('${String(i.name).replace(/'/g,"\\'")}',${parseFloat(i.qty_on_hand||0)},${posRate(i)})">${esc(i.name)}</button>`
     ).join('');
   }
 }
@@ -2952,7 +2898,7 @@ async function loadRecipes(){
     const data=await (await fetch(API+'/recipes')).json();
     body.innerHTML=data.length?data.map(r=>{
       const margin=(parseFloat(r.sale_price||0)-parseFloat(r.cost||0));
-      return `<tr><td><b>${esc(r.name)}</b></td><td>${(r.ingredients||[]).map(i=>`${esc(i.name)} ${i.qty}`).join(', ')}</td><td>₨${fmt(r.cost)}</td><td>₨${fmt(r.sale_price)}</td><td style="color:${margin>=0?'var(--ok)':'var(--err)'};">₨${fmt(margin)}</td></tr>`;
+      return `<tr><td><b>${r.name}</b></td><td>${(r.ingredients||[]).map(i=>`${i.name} ${i.qty}`).join(', ')}</td><td>₨${fmt(r.cost)}</td><td>₨${fmt(r.sale_price)}</td><td style="color:${margin>=0?'var(--ok)':'var(--err)'};">₨${fmt(margin)}</td></tr>`;
     }).join(''):emptyRow(5,'Recipes yahan add karein');
   }catch(e){body.innerHTML=emptyRow(5,'Error: '+e.message);}
 }
@@ -3002,9 +2948,9 @@ function initTaxDates(){
   const to=document.getElementById('tax-to');
   if(from && !from.value){
     const now=new Date();
-    from.value=localDate(new Date(now.getFullYear(),now.getMonth(),1));
+    from.value=new Date(now.getFullYear(),now.getMonth(),1).toISOString().slice(0,10);
   }
-  if(to && !to.value) to.value=localDate();
+  if(to && !to.value) to.value=new Date().toISOString().slice(0,10);
 }
 async function loadTaxPanel(){
   const body=document.getElementById('tax-body');
@@ -3042,7 +2988,7 @@ async function loadTaxPanel(){
         const col=sign<0?'var(--err)':'var(--hi)';
         const doc=[r.wht_cpr_no,r.wht_certificate_no].filter(Boolean).join(' / ')||'—';
         const taxDoc=[r.tax_doc_no,r.tax_uuid].filter(Boolean).join(' / ');
-        return `<tr style="color:${col};cursor:pointer;" onclick="loadVoucherById(${r.id})"><td>${r.date}</td><td>${esc(r.voucher_no||'—')}${taxDoc?`<div style="font-size:10px;color:var(--lo);">${esc(taxDoc)}</div>`:''}</td><td>${r.entry_type}${sign<0?' / '+(r.effective_type||''):''}</td><td>${esc(r.description||'')}</td><td>₨${fmt(sign*(tax.base_amount||0))}</td><td>₨${fmt(sign*(tax.sales_tax||0))}</td><td>₨${fmt(sign*(tax.fed||0))}</td><td>₨${fmt(sign*(tax.wht_amount||0))}</td><td>₨${fmt(sign*(tax.gross_invoice||r.total_amount||0))}</td><td>${esc(doc)}</td></tr>`;
+        return `<tr style="color:${col};cursor:pointer;" onclick="loadVoucherById(${r.id})"><td>${r.date}</td><td>${r.voucher_no||'—'}${taxDoc?`<div style="font-size:10px;color:var(--lo);">${esc(taxDoc)}</div>`:''}</td><td>${r.entry_type}${sign<0?' / '+(r.effective_type||''):''}</td><td>${esc(r.description||'')}</td><td>₨${fmt(sign*(tax.base_amount||0))}</td><td>₨${fmt(sign*(tax.sales_tax||0))}</td><td>₨${fmt(sign*(tax.fed||0))}</td><td>₨${fmt(sign*(tax.wht_amount||0))}</td><td>₨${fmt(sign*(tax.gross_invoice||r.total_amount||0))}</td><td>${esc(doc)}</td></tr>`;
       }).join(''):emptyRow(10,'No tax entries yet');
     }
     if(partiesBody){
@@ -3377,7 +3323,7 @@ async function loadPL(){
       <div class="chart-card">
         <div class="chart-head"><div><div class="chart-title">Expense Pie Chart</div><div class="chart-meta">Operating cost split</div></div><div class="chart-value">₨${fmt(d.total_expense||0)}</div></div>
         ${svgDonut((d.expense||[]).slice(0,5).map((x,i)=>({label:x.name,value:x.amount,color:['var(--err)','var(--warn)','var(--a2)','var(--a1)','var(--cyan)'][i]})))}
-        <div class="mini-legend">${(d.expense||[]).slice(0,4).map((x,i)=>`<span><i class="legend-dot" style="background:${['var(--err)','var(--warn)','var(--a2)','var(--a1)'][i]}"></i>${esc(x.name)}</span>`).join('')}</div>
+        <div class="mini-legend">${(d.expense||[]).slice(0,4).map((x,i)=>`<span><i class="legend-dot" style="background:${['var(--err)','var(--warn)','var(--a2)','var(--a1)'][i]}"></i>${x.name}</span>`).join('')}</div>
       </div>`);
   }catch(e){out.innerHTML='<div style="padding:20px;color:var(--err);">Error: '+e.message+'</div>';}
 }
@@ -3396,8 +3342,8 @@ async function showTB(){
         ${Math.abs(totalDr-totalCr)<0.01?'✓ Balanced':'⚠ Not Balanced'}</span></div>
       <table><thead><tr><th>Code</th><th>Account</th><th>Type</th><th>Debit ₨</th><th>Credit ₨</th></tr></thead>
       <tbody>${rows.map(r=>`<tr>
-        <td>${r.code||'—'}</td><td>${esc(r.name)}</td>
-        <td><span class="badge ${r.type==='Asset'?'ok':r.type==='Liability'?'over':r.type==='Income'?'post':'pend'}">${esc(r.type)}</span></td>
+        <td>${r.code||'—'}</td><td>${r.name}</td>
+        <td><span class="badge ${r.type==='Asset'?'ok':r.type==='Liability'?'over':r.type==='Income'?'post':'pend'}">${r.type}</span></td>
         <td>${r.total_debit>0?'₨'+fmt(r.total_debit):'—'}</td>
         <td>${r.total_credit>0?'₨'+fmt(r.total_credit):'—'}</td>
       </tr>`).join('')}
@@ -3427,13 +3373,7 @@ async function loadBalanceSheet(){
     const r=await fetch(API+'/reports/balance-sheet');
     if(!r.ok) throw new Error('HTTP '+r.status);
     const d=await r.json();
-    // Amounts are signed now (contra assets, drawings, accumulated losses).
-    // Math.abs() here hid the minus sign and made the columns look wrong even
-    // though the sheet balanced.
-    const row=(x)=>{
-      const neg=Number(x.amount)<0;
-      return `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--b);font-size:12px;"><span>${esc(x.name)}</span><span style="${neg?'color:var(--err);':''}">${neg?'(₨'+fmt(Math.abs(x.amount))+')':'₨'+fmt(x.amount)}</span></div>`;
-    };
+    const row=(x)=>`<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--b);font-size:12px;"><span>${x.name}</span><span>₨${fmt(Math.abs(x.amount))}</span></div>`;
     out.innerHTML=`<div class="dc" style="margin-top:16px;">
       <div style="display:flex;justify-content:space-between;margin-bottom:14px;align-items:center;">
         <h3 style="font-family:var(--fh);font-size:16px;">Balance Sheet — ${d.as_of}</h3>
@@ -3473,8 +3413,8 @@ async function loadStockReport(){
         const badge=r.qty_on_hand<=0?'<span class="badge over">Out</span>':
                     r.qty_on_hand<=r.min_qty?'<span class="badge pend">Low</span>':
                     '<span class="badge ok">OK</span>';
-        return `<tr><td><b>${esc(r.name)}</b></td><td>${esc(r.category||'General')}</td>
-          <td>${r.qty_on_hand}</td><td>${esc(r.unit)}</td>
+        return `<tr><td><b>${r.name}</b></td><td>${r.category||'General'}</td>
+          <td>${r.qty_on_hand}</td><td>${r.unit}</td>
           <td>₨${fmt(r.purchase_rate)}</td>
           <td style="color:var(--ok);font-weight:600;">₨${fmt(r.stock_value||0)}</td>
           <td>${badge}</td></tr>`;
@@ -3491,7 +3431,7 @@ async function loadDaily(){
     out.innerHTML=`<div class="tw" style="margin-top:16px;"><div class="th2"><h3>Today's Activity</h3></div>
       <table><thead><tr><th>Voucher</th><th>Description</th><th>Type</th><th>Amount ₨</th><th>Status</th></tr></thead>
       <tbody>${data.length?data.map(r=>`<tr>
-        <td>${esc(r.voucher_no||'—')}</td><td>${esc(r.description)}</td><td>${r.entry_type}</td>
+        <td>${r.voucher_no||'—'}</td><td>${r.description}</td><td>${r.entry_type}</td>
         <td>₨${fmt(r.total_amount)}</td><td><span class="badge post">Posted</span></td>
       </tr>`).join(''):'<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--lo);">Aaj koi entry nahi</td></tr>'}
       </tbody></table></div>`;
@@ -3510,7 +3450,7 @@ async function loadSystemHealth(){
         <span class="badge ${d.ok?'ok':'over'}">${d.ok?'All Clear':'Needs Attention'}</span>
       </div>
       ${(d.checks||[]).map(c=>`<div style="display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--b);">
-        <div><b>${c.ok?'✓':'⚠'} ${esc(c.name)}</b><div style="font-size:11px;color:var(--md);margin-top:3px;">${typeof c.detail==='string'?c.detail:JSON.stringify(c.detail)}</div></div>
+        <div><b>${c.ok?'✓':'⚠'} ${c.name}</b><div style="font-size:11px;color:var(--md);margin-top:3px;">${typeof c.detail==='string'?c.detail:JSON.stringify(c.detail)}</div></div>
         <span style="color:${c.ok?'var(--ok)':'var(--err)'};font-weight:700;">${c.ok?'OK':'Issue'}</span>
       </div>`).join('')}
     </div>`;
@@ -3584,7 +3524,7 @@ async function loadBackups(){
     const data=await r.json();
     out.innerHTML=`<div class="tw" style="margin-top:16px;"><div class="th2"><h3>Backups</h3></div>
       <table><thead><tr><th>File</th><th>Size</th><th>Action</th></tr></thead>
-      <tbody>${data.length?data.map(b=>`<tr><td>${esc(b.name)}</td><td>${Math.round(b.size/1024)} KB</td><td><button class="btn sm" onclick="restoreBackup(${jsArg(b.name)})">Restore</button></td></tr>`).join(''):'<tr><td colspan="3" class="empty">No backups</td></tr>'}</tbody></table></div>`;
+      <tbody>${data.length?data.map(b=>`<tr><td>${b.name}</td><td>${Math.round(b.size/1024)} KB</td><td><button class="btn sm" onclick="restoreBackup('${b.name}')">Restore</button></td></tr>`).join(''):'<tr><td colspan="3" class="empty">No backups</td></tr>'}</tbody></table></div>`;
   }catch(e){out.innerHTML='<div style="padding:20px;color:var(--err);">Error: '+e.message+'</div>';}
 }
 
@@ -3621,7 +3561,7 @@ async function loadGeneralLedger(){
     const data=await r.json();
     out.innerHTML=`<div class="tw" style="margin-top:16px;"><div class="th2"><h3>General Ledger</h3></div>
       <table><thead><tr><th>Date</th><th>Voucher</th><th>Account</th><th>Description</th><th>Debit</th><th>Credit</th></tr></thead>
-      <tbody>${data.map(r=>`<tr style="cursor:pointer;" onclick="loadVoucherDetail(${jsArg(r.voucher_no||'')})"><td>${r.date}</td><td>${esc(r.voucher_no||'—')}</td><td>${esc(r.account_name)}</td><td>${esc(r.description)}</td><td>${r.debit?'₨'+fmt(r.debit):'—'}</td><td>${r.credit?'₨'+fmt(r.credit):'—'}</td></tr>`).join('')}</tbody></table></div>`;
+      <tbody>${data.map(r=>`<tr style="cursor:pointer;" onclick="loadVoucherDetail('${r.voucher_no||''}')"><td>${r.date}</td><td>${r.voucher_no||'—'}</td><td>${r.account_name}</td><td>${r.description}</td><td>${r.debit?'₨'+fmt(r.debit):'—'}</td><td>${r.credit?'₨'+fmt(r.credit):'—'}</td></tr>`).join('')}</tbody></table></div>`;
   }catch(e){out.innerHTML='<div style="padding:20px;color:var(--err);">Error: '+e.message+'</div>';}
 }
 
@@ -3633,7 +3573,7 @@ async function loadInvoices(){
     const data=await r.json();
     out.innerHTML=`<div class="tw" style="margin-top:16px;"><div class="th2"><h3>Invoices / Vouchers</h3></div>
       <table><thead><tr><th>Date</th><th>Voucher</th><th>Ref</th><th>Type</th><th>Party</th><th>Description</th><th>Amount</th></tr></thead>
-      <tbody>${data.map(r=>`<tr style="cursor:pointer;" onclick="loadVoucherById(${r.id})"><td>${r.date}</td><td>${esc(r.voucher_no||'—')}</td><td>${r.reference_no||'—'}</td><td>${r.entry_type}</td><td>${esc(r.party_name||'—')}</td><td>${esc(r.description)}</td><td>₨${fmt(r.total_amount)}</td></tr>`).join('')}</tbody></table></div>`;
+      <tbody>${data.map(r=>`<tr style="cursor:pointer;" onclick="loadVoucherById(${r.id})"><td>${r.date}</td><td>${r.voucher_no||'—'}</td><td>${r.reference_no||'—'}</td><td>${r.entry_type}</td><td>${r.party_name||'—'}</td><td>${r.description}</td><td>₨${fmt(r.total_amount)}</td></tr>`).join('')}</tbody></table></div>`;
   }catch(e){out.innerHTML='<div style="padding:20px;color:var(--err);">Error: '+e.message+'</div>';}
 }
 
@@ -3725,7 +3665,7 @@ async function loadVoucherById(id){
     const printHtml=`<div>
       <div style="display:flex;justify-content:space-between;margin-bottom:18px;">
         <div><h2>${invoiceTitle}</h2><div style="font-size:18px;font-weight:700;margin-bottom:4px;">${co}</div>${sellerTax?`<div style="color:#64748b;font-size:12px;margin-bottom:8px;">${sellerTax}</div>`:''}<div><b>${e.entry_type==='purchase'?'Supplier':'Buyer'}:</b> ${esc(party)}</div>${partyTax?`<div style="color:#64748b;font-size:12px;">${partyTax}</div>`:''}<div style="margin-top:6px;">Description: ${esc(e.description)}</div></div>
-        <div style="text-align:right;"><div><b>${esc(e.voucher_no||'Voucher')}</b></div>${hasTax?`<div>Tax Doc: ${esc(taxDocNo||'—')}</div><div>UUID: ${esc(taxUuid||'—')}</div>`:''}<div>Date: ${e.date}</div><div>Ref: ${e.reference_no||'—'}</div></div>
+        <div style="text-align:right;"><div><b>${e.voucher_no||'Voucher'}</b></div>${hasTax?`<div>Tax Doc: ${esc(taxDocNo||'—')}</div><div>UUID: ${esc(taxUuid||'—')}</div>`:''}<div>Date: ${e.date}</div><div>Ref: ${e.reference_no||'—'}</div></div>
       </div>
       ${itemTable}
       ${taxIdentityBlock}
@@ -3757,7 +3697,7 @@ async function loadVoucherById(id){
     </div>`:'';
     out.innerHTML=`<div class="dc invoice-print" style="margin-top:16px;background:#fff;color:#0f172a;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-        <div><h3 style="color:#0f172a;">${invoiceTitle}</h3><div style="font-size:12px;color:#475569;">${co}${sellerTax?' · '+sellerTax:''}</div><div style="font-size:12px;color:#475569;">${esc(e.voucher_no||'Voucher')} · ${e.entry_type.toUpperCase()} · ${e.date}</div><div style="font-size:12px;color:#475569;">${esc(e.description)}</div></div>
+        <div><h3 style="color:#0f172a;">${invoiceTitle}</h3><div style="font-size:12px;color:#475569;">${co}${sellerTax?' · '+sellerTax:''}</div><div style="font-size:12px;color:#475569;">${e.voucher_no||'Voucher'} · ${e.entry_type.toUpperCase()} · ${e.date}</div><div style="font-size:12px;color:#475569;">${esc(e.description)}</div></div>
         <div style="display:flex;gap:8px;"><button class="btn sm" onclick="printCurrentVoucher()">Print/PDF</button><button class="btn sm" onclick="reverseVoucher(${e.id})">Reverse</button></div>
       </div>
       ${printableItems.length?`<div style="margin-bottom:12px;"><h4 style="color:#0f172a;margin:0 0 6px;">Item Details</h4>${itemTable.replaceAll('Rs ','₨')}</div>`:''}
@@ -3765,7 +3705,7 @@ async function loadVoucherById(id){
       ${whtEditor}
       <table><thead><tr><th>Account</th><th>Debit</th><th>Credit</th><th>Party</th></tr></thead>
       <tbody>${(d.lines||[]).map(l=>`<tr><td>${esc(l.account_name)}</td><td>${l.debit?'₨'+fmt(l.debit):'—'}</td><td>${l.credit?'₨'+fmt(l.credit):'—'}</td><td>${esc(l.party_name||'—')}</td></tr>`).join('')}</tbody></table>
-      ${(d.stock_movements||[]).length?`<div style="margin-top:12px;font-size:12px;color:var(--cyan);">Stock: ${(d.stock_movements||[]).map(m=>`${esc(m.item_name)} ${m.movement_type} ${m.qty} @ ₨${fmt(m.rate)}`).join(', ')}</div>`:''}
+      ${(d.stock_movements||[]).length?`<div style="margin-top:12px;font-size:12px;color:var(--cyan);">Stock: ${(d.stock_movements||[]).map(m=>`${m.item_name} ${m.movement_type} ${m.qty} @ ₨${fmt(m.rate)}`).join(', ')}</div>`:''}
     </div>`;
   }catch(e){out.innerHTML='<div style="padding:20px;color:var(--err);">Error: '+e.message+'</div>';}
 }
@@ -3815,7 +3755,7 @@ async function reverseVoucher(id){
 
 function loadVoucherReversalTool(){
   const out=document.getElementById('report-output');
-  const today=localDate();
+  const today=new Date().toISOString().slice(0,10);
   out.innerHTML=`<div class="dc" style="margin-top:16px;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;">
       <div>
@@ -3849,7 +3789,7 @@ async function previewVoucherForReversal(){
     box.innerHTML=`<div class="tw" style="margin:0;">
       <div class="th2"><h3>${esc(e.voucher_no||vno)} · ${esc(e.entry_type||'')}</h3><span style="font-size:12px;color:${alreadyReversal?'var(--err)':'var(--md)'};">${alreadyReversal?'Reversal voucher cannot be reversed':'Ready to reverse'}</span></div>
       <table><thead><tr><th>Date</th><th>Description</th><th>Amount</th><th>Status</th></tr></thead>
-      <tbody><tr><td>${e.date}</td><td>${esc(e.description||'')}</td><td>₨${fmt(e.total_amount)}</td><td>${esc(e.status||'posted')}</td></tr></tbody></table>
+      <tbody><tr><td>${e.date}</td><td>${esc(e.description||'')}</td><td>₨${fmt(e.total_amount)}</td><td>${e.status||'posted'}</td></tr></tbody></table>
       <table><thead><tr><th>Account</th><th>Debit</th><th>Credit</th><th>Party</th></tr></thead>
       <tbody>${lines.map(l=>`<tr><td>${esc(l.account_name)}</td><td>${l.debit?'₨'+fmt(l.debit):'—'}</td><td>${l.credit?'₨'+fmt(l.credit):'—'}</td><td>${esc(l.party_name||'—')}</td></tr>`).join('')}</tbody></table>
     </div>`;
@@ -3890,7 +3830,7 @@ async function loadAging(){
           statusTxt=isVendor?'Advance paid':'Advance received';
           statusColor='var(--warn)';
         }
-        return `<tr><td><b>${esc(r.name)}</b></td><td>${esc(r.type)}</td>
+        return `<tr><td><b>${r.name}</b></td><td>${r.type}</td>
           <td>₨${fmt(r['0_30']||0)}</td><td>₨${fmt(r['31_60']||0)}</td><td>₨${fmt(r['61_90']||0)}</td><td>₨${fmt(r['90_plus']||0)}</td>
           <td style="color:${statusColor};font-weight:600;">₨${fmt(Math.abs(r.balance))}</td>
           <td style="color:${statusColor};font-size:11px;">${statusTxt}</td></tr>`;
@@ -4035,7 +3975,7 @@ function buildPreviewHTML(entry){
     </div>`).join('');
   const itemRows=(entry.items||[]).map(x=>`
     <div class="er">
-      <span class="est">Stock: ${esc(x.item)} ${entry.type==='purchase'?'+':'-'}${x.qty} ${esc(x.unit||'units')} @ ₨${fmt(x.rate||0)}</span>
+      <span class="est">Stock: ${esc(x.item)} ${entry.type==='purchase'?'+':'-'}${x.qty} ${x.unit||'units'} @ ₨${fmt(x.rate||0)}</span>
       <span>₨${fmt(x.total||0)}</span>
     </div>`).join('');
   const serviceRow=entry.service_name?`
@@ -4045,7 +3985,7 @@ function buildPreviewHTML(entry){
     </div>`:'';
   const stockRow=itemRows || (entry.item&&entry.qty?`
     <div class="er">
-      <span class="est">Stock: ${entry.item} ${entry.type==='purchase'?'+':'-'}${entry.qty} ${esc(entry.unit||'units')} @ ₨${fmt(entry.rate||0)}</span>
+      <span class="est">Stock: ${entry.item} ${entry.type==='purchase'?'+':'-'}${entry.qty} ${entry.unit||'units'} @ ₨${fmt(entry.rate||0)}</span>
       <span></span>
     </div>`:'');
   const tax=entry.tax_summary||null;
@@ -4339,13 +4279,13 @@ function showEntryPreview(txn, cid){
   const partyDisplay = txn.party || 'Walk-in Customer';
   const en = isEnglish();
   let summary='';
-  const itemSummary=(txn.items||[]).map(x=>`${esc(x.item)} ${x.qty} ${esc(x.unit||'units')} @ ₨${fmt(x.rate)}`).join('<br>');
+  const itemSummary=(txn.items||[]).map(x=>`${esc(x.item)} ${x.qty} ${x.unit||'units'} @ ₨${fmt(x.rate)}`).join('<br>');
   if(txn.type==='purchase') summary=en?
-    `Purchase from <b>${partyDisplay}</b><br>${itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${esc(txn.unit||'')}</b> @ ₨${fmt(txn.rate)}`}<br>Total: <b>₨${fmt(txn.total)}</b>`:
-    `<b>${partyDisplay}</b> se purchase<br>${itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${esc(txn.unit||'')}</b> @ ₨${fmt(txn.rate)}`}<br>Total: <b>₨${fmt(txn.total)}</b>`;
+    `Purchase from <b>${partyDisplay}</b><br>${itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${txn.unit||''}</b> @ ₨${fmt(txn.rate)}`}<br>Total: <b>₨${fmt(txn.total)}</b>`:
+    `<b>${partyDisplay}</b> se purchase<br>${itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${txn.unit||''}</b> @ ₨${fmt(txn.rate)}`}<br>Total: <b>₨${fmt(txn.total)}</b>`;
   else if(txn.type==='sale') summary=en?
-    `${txn.service_name?'Service sale':'Sale'} to <b>${partyDisplay}</b><br>${txn.service_name?`<b>${esc(txn.service_name)}</b>`:(itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${esc(txn.unit||'')}</b> @ ₨${fmt(txn.rate)}`)}<br>Total: <b>₨${fmt(txn.total)}</b>`:
-    `<b>${partyDisplay}</b> ko ${txn.service_name?'service sale':'sale'}<br>${txn.service_name?`<b>${esc(txn.service_name)}</b>`:(itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${esc(txn.unit||'')}</b> @ ₨${fmt(txn.rate)}`)}<br>Total: <b>₨${fmt(txn.total)}</b>`;
+    `${txn.service_name?'Service sale':'Sale'} to <b>${partyDisplay}</b><br>${txn.service_name?`<b>${esc(txn.service_name)}</b>`:(itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${txn.unit||''}</b> @ ₨${fmt(txn.rate)}`)}<br>Total: <b>₨${fmt(txn.total)}</b>`:
+    `<b>${partyDisplay}</b> ko ${txn.service_name?'service sale':'sale'}<br>${txn.service_name?`<b>${esc(txn.service_name)}</b>`:(itemSummary||`<b>${txn.item||''} ${txn.qty||''} ${txn.unit||''}</b> @ ₨${fmt(txn.rate)}`)}<br>Total: <b>₨${fmt(txn.total)}</b>`;
   else if(txn.type==='payment') summary=en?`Payment to <b>${partyDisplay}</b> ₨<b>${fmt(txn.total)}</b>`:`<b>${partyDisplay}</b> ko ₨<b>${fmt(txn.total)}</b> payment`;
   else if(txn.type==='receipt') summary=en?`Receipt from <b>${partyDisplay}</b> ₨<b>${fmt(txn.total)}</b>`:`<b>${partyDisplay}</b> se ₨<b>${fmt(txn.total)}</b> received`;
   else if(txn.type==='salary') summary=en?`Salary paid to <b>${partyDisplay}</b> ₨<b>${fmt(txn.total)}</b>`:`<b>${partyDisplay}</b> ki salary ₨<b>${fmt(txn.total)}</b>`;
@@ -4370,7 +4310,7 @@ async function approveEntry(){
     const data=await resp.json();
     if(data.error){toast('Error: '+data.error,'err');addMsg('❌ '+data.error,'ai');return;}
     toast(tx('✓ Entry post ho gayi!','✓ Entry posted!'));
-    addMsg(tx(`Entry post ho gayi! ✅<br><br><b>${esc(e.description)}</b><br>Amount: ₨${fmt(e.total)}<br><br>Aur koi transaction?`,`Entry posted! ✅<br><br><b>${esc(e.description)}</b><br>Amount: ₨${fmt(e.total)}<br><br>Any other transaction?`),'ai');
+    addMsg(tx(`Entry post ho gayi! ✅<br><br><b>${e.description}</b><br>Amount: ₨${fmt(e.total)}<br><br>Aur koi transaction?`,`Entry posted! ✅<br><br><b>${e.description}</b><br>Amount: ₨${fmt(e.total)}<br><br>Any other transaction?`),'ai');
     // Full state reset after every successful post
     currentEntry = null;
     window._simTxn = null; window._simCid = null;
@@ -4426,7 +4366,7 @@ function showSimilarityAlert(matches, txn, cid, onConfirm){
     div.style.cssText = 'background:var(--panel);border:1px solid var(--b);border-radius:10px;padding:10px 14px;margin-bottom:8px;cursor:pointer;transition:.2s;';
     div.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span style="font-size:13px;font-weight:600;">${esc(m.name)}</span>
+        <span style="font-size:13px;font-weight:600;">${m.name}</span>
         <span style="font-size:11px;background:rgba(245,158,11,.15);color:var(--warn);padding:2px 8px;border-radius:99px;">${m.similarity}% match</span>
       </div>
       <div style="font-size:11px;color:var(--md);margin-top:3px;">${m.type} — Balance: ₨${fmt(Math.abs(m.balance||0))}</div>
@@ -4710,10 +4650,10 @@ function showItemSimilarityAlert(matches, txn, cid){
     div.style.cssText='background:var(--panel);border:1px solid var(--b);border-radius:10px;padding:10px 14px;margin-bottom:8px;cursor:pointer;transition:.2s;';
     div.innerHTML=`
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-        <span style="font-size:13px;font-weight:600;">${esc(m.name)}</span>
+        <span style="font-size:13px;font-weight:600;">${m.name}</span>
         <span style="font-size:11px;background:rgba(245,158,11,.15);color:var(--warn);padding:2px 8px;border-radius:99px;white-space:nowrap;">${m.similarity}% match</span>
       </div>
-      <div style="font-size:11px;color:var(--md);margin-top:3px;">Qty: ${fmt(m.qty_on_hand||0)} ${esc(m.unit||'')} — Rate: ₨${fmt(m.purchase_rate||0)}</div>
+      <div style="font-size:11px;color:var(--md);margin-top:3px;">Qty: ${fmt(m.qty_on_hand||0)} ${m.unit||''} — Rate: ₨${fmt(m.purchase_rate||0)}</div>
       <div style="font-size:11px;color:var(--a1);margin-top:4px;">${en?'Click to use this stock item':'Click: Isi stock item ko use karo'}</div>`;
     div.addEventListener('click',()=>itemSimSelectExisting(m.name));
     div.addEventListener('mouseover',()=>div.style.borderColor='var(--a1)');
@@ -4902,23 +4842,6 @@ function updateModel(v){
   const h=document.getElementById('set-key-hint');
   if(h) h.textContent=AI_KEY_HINTS[v]||'';
 }
-async function changePassword(){
-  const cur=document.getElementById('pw-current').value;
-  const nw=document.getElementById('pw-new').value;
-  const cf=document.getElementById('pw-confirm').value;
-  if(!cur||!nw){toast(tx('Purana aur naya password dono zaroori hain','Both current and new password are required'),'err');return;}
-  if(nw.length<8){toast(tx('Naya password kam az kam 8 characters ka ho','New password must be at least 8 characters'),'err');return;}
-  if(nw!==cf){toast(tx('Naya password match nahi kar raha','New passwords do not match'),'err');return;}
-  try{
-    const r=await fetch(API+'/auth/change-password',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({current_password:cur,new_password:nw})});
-    const d=await r.json();
-    if(!d.ok){toast(d.error||'Password change failed','err');return;}
-    ['pw-current','pw-new','pw-confirm'].forEach(id=>{const el=document.getElementById(id); if(el) el.value='';});
-    toast(tx('Password change ho gaya','Password updated'));
-  }catch(e){toast('Error: '+e.message,'err');}
-}
-
 function saveSettings(){
   if(!isAdmin()){toast(tx('Settings sirf Admin save kar sakta hai','Only Admin can save settings'),'warn');return;}
   S.aiModel=document.getElementById('set-model').value;
@@ -4969,7 +4892,7 @@ async function loadUsers(){
   if(!isAdmin()){el.textContent='Users list sirf Admin dekh sakta hai';return;}
   try{
     const users=await (await fetch(API+'/auth/users')).json();
-    el.innerHTML=`<table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Action</th></tr></thead><tbody>${users.map(u=>`<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${u.active?'Active':'Disabled'}</td><td>${u.active?`<button class="btn sm" onclick="deleteUser(${u.id},${jsArg(u.username)})">Disable</button>`:'—'}</td></tr>`).join('')}</tbody></table>`;
+    el.innerHTML=`<table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Action</th></tr></thead><tbody>${users.map(u=>`<tr><td>${u.username}</td><td>${u.role}</td><td>${u.active?'Active':'Disabled'}</td><td>${u.active?`<button class="btn sm" onclick="deleteUser(${u.id},'${u.username.replace(/'/g,"\\'")}')">Disable</button>`:'—'}</td></tr>`).join('')}</tbody></table>`;
   }catch(e){el.textContent='Users load nahi hue: '+e.message;}
 }
 async function deleteUser(id,username){
@@ -5291,7 +5214,7 @@ async function undoLastEntry(){
     toast('✓ Last entry undo ho gayi!');
     // Show what was undone
     const entry = d.undone;
-    addMsg(`↩ Entry undo ho gayi!<br><br><b>${esc(entry.description)}</b><br>Amount: ₨${fmt(entry.total_amount)}<br><br>Stock aur balances wapis ho gaye.`, 'ai');
+    addMsg(`↩ Entry undo ho gayi!<br><br><b>${entry.description}</b><br>Amount: ₨${fmt(entry.total_amount)}<br><br>Stock aur balances wapis ho gaye.`, 'ai');
     loadDashboard();
     loadLedger();
     const activePanel = document.querySelector('.panel.act')?.id?.replace('panel-','');
@@ -5321,13 +5244,12 @@ async function init(){
     navigator.serviceWorker.register('/service-worker.js').catch(()=>{});
   }
   const ed=document.getElementById('entry-date');
-  const today=localDate();
-  // Back dating is valid accounting work; only future dates are rejected.
-  if(ed){ ed.value=today; ed.removeAttribute('min'); ed.max=today; }
+  const today=new Date().toISOString().slice(0,10);
+  if(ed){ ed.value=today; ed.min=today; }
   const pd=document.getElementById('prod-date');
-  if(pd){ pd.removeAttribute('min'); pd.max=today; if(!pd.value) pd.value=today; }
+  if(pd){ pd.min=today; if(!pd.value) pd.value=today; }
   const posd=document.getElementById('pos-date');
-  if(posd){ posd.removeAttribute('min'); posd.max=today; if(!posd.value) posd.value=today; }
+  if(posd){ posd.min=today; if(!posd.value) posd.value=today; }
   // Show hint for default model
   const h=document.getElementById('key-hint');
   if(h) h.textContent=AI_KEY_HINTS['gemini'];
@@ -5335,12 +5257,6 @@ async function init(){
     if(currentUser){
       if(await refreshCompany()) {
         launchApp();
-      } else if(sessionExpired){
-        // Session ended (expired, logged out elsewhere, or server restarted).
-        // Keep the company and just ask for the password again.
-        currentUser=null;
-        localStorage.removeItem('datanura_user');
-        showLogin();
       } else {
         showSetup();
       }
