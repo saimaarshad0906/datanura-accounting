@@ -1,0 +1,37 @@
+{
+  "name": "Datanura AI Accounting",
+  "short_name": "Datanura AI",
+  "description": "AI accounting, ledgers, stock, bank cash and reports.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#050d1a",
+  "theme_color": "#050d1a",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/assets/datanura-logo.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/datanura-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "AI Entry",
+      "short_name": "Entry",
+      "url": "/?panel=chat"
+    },
+    {
+      "name": "Reports",
+      "short_name": "Reports",
+      "url": "/?panel=reports"
+    }
+  ]
+}
