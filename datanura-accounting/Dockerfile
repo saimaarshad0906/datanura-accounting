@@ -18,7 +18,6 @@ RUN chmod +x /app/start.sh \
  && useradd --create-home --uid 10001 datanura \
  && chown -R datanura:datanura /app /data
 
-VOLUME ["/data"]
 USER datanura
 
 CMD ["/app/start.sh"]
